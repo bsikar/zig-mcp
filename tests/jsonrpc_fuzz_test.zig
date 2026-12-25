@@ -115,3 +115,72 @@ test "deterministic adversarial fuzz corpus never crashes or leaks" {
         } else |_| {}
     }
 }
+
+test "bounded iterative JSON parser enforces max_array_items boundary" {
+    const gpa = std.testing.allocator;
+    const limits = mcp.jsonrpc.ParseLimits{ .max_array_items = 4 };
+
+    var ok_p = try mcp.jsonrpc.parseValueOwned(gpa, "[1,2,3,4]", limits);
+    try std.testing.expectEqual(@as(usize, 4), ok_p.value.array.items.len);
+    ok_p.deinit();
+
+    try std.testing.expectError(error.MaxArrayItemsExceeded, mcp.jsonrpc.parseValueOwned(gpa, "[1,2,3,4,5]", limits));
+}
+
+test "readBodyBounded handles max_bytes=0 and maxInt(usize) without overflow" {
+    const gpa = std.testing.allocator;
+    var r_empty = std.Io.Reader.fixed("");
+    const empty_out = try mcp.jsonrpc.readBodyBounded(&r_empty, gpa, 0);
+    defer gpa.free(empty_out);
+    try std.testing.expectEqual(@as(usize, 0), empty_out.len);
+
+    var r_one = std.Io.Reader.fixed("a");
+    try std.testing.expectError(error.PayloadTooLarge, mcp.jsonrpc.readBodyBounded(&r_one, gpa, 0));
+
+    var r_ok = std.Io.Reader.fixed("hello");
+    const max_out = try mcp.jsonrpc.readBodyBounded(&r_ok, gpa, std.math.maxInt(usize));
+    defer gpa.free(max_out);
+    try std.testing.expectEqualStrings("hello", max_out);
+}
+
+test "pagination cursor round-trip and adversarial decode refusals" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 0, 1, 42, 65535, std.math.maxInt(u32), std.math.maxInt(usize) }) |off| {
+        const cur = try mcp.pagination.encodeCursor(gpa, off);
+        defer gpa.free(cur);
+        try std.testing.expectEqual(off, try mcp.pagination.decodeCursor(cur));
+    }
+
+    const bad_cursors = [_][]const u8{
+        "",
+        "!!!not-base64!!!",
+        "YQ",
+        "eDox",
+        "bzotMQ",
+        "bzo5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    };
+    for (bad_cursors) |bad| {
+        try std.testing.expectError(error.InvalidCursor, mcp.pagination.decodeCursor(bad));
+    }
+}
+
+test "fuzz: parseMessageOwned handles arbitrary bytes without crash or leak" {
+    const one = struct {
+        fn one(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [512]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+            const limits = mcp.jsonrpc.ParseLimits{
+                .max_depth = 16,
+                .max_keys = 128,
+                .max_array_items = 256,
+                .max_bytes = 4096,
+            };
+            if (mcp.jsonrpc.parseMessageOwned(std.testing.allocator, input, limits)) |ok| {
+                var p = ok;
+                p.deinit();
+            } else |_| {}
+        }
+    }.one;
+    try std.testing.fuzz({}, one, .{});
+}

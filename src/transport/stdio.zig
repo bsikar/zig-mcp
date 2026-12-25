@@ -7,6 +7,7 @@ pub const StdioConfig = struct {
     in_file: ?std.Io.File = null,
     out_file: ?std.Io.File = null,
     max_line_bytes: usize = 256 * 1024,
+    max_concurrent_tool_calls: usize = 64,
     principal: ?[]const u8 = "stdio",
 };
 
@@ -26,6 +27,7 @@ pub const StdioTransport = struct {
     in_file: std.Io.File,
     out_file: std.Io.File,
     max_line_bytes: usize,
+    max_concurrent_tool_calls: usize,
     principal: ?[]const u8,
 
     write_mutex: std.Io.Mutex = .init,
@@ -40,6 +42,7 @@ pub const StdioTransport = struct {
             .in_file = config.in_file orelse std.Io.File.stdin(),
             .out_file = config.out_file orelse std.Io.File.stdout(),
             .max_line_bytes = config.max_line_bytes,
+            .max_concurrent_tool_calls = config.max_concurrent_tool_calls,
             .principal = config.principal,
         };
     }
@@ -75,26 +78,16 @@ pub const StdioTransport = struct {
         var read_buf: [4096]u8 = undefined;
         var reader = self.in_file.readerStreaming(self.io, &read_buf);
 
-        var line_buf: std.ArrayList(u8) = .empty;
-        defer line_buf.deinit(self.gpa);
-        var discarding_oversize = false;
+        var accum = LineAccumulator.init(self.gpa, self.max_line_bytes);
+        defer accum.deinit();
 
         while (true) {
             const avail = reader.interface.peekGreedy(1) catch |err| switch (err) {
                 error.EndOfStream => {
-                    if (discarding_oversize) {
-                        self.queue.putOneUncancelable(self.io, .too_long) catch {};
-                    } else if (line_buf.items.len > 0) {
-                        var trimmed = line_buf.items;
-                        if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '\r') {
-                            trimmed = trimmed[0 .. trimmed.len - 1];
-                        }
-                        if (trimmed.len > 0) {
-                            const owned = self.gpa.dupe(u8, trimmed) catch return;
-                            self.queue.putOneUncancelable(self.io, .{ .line = owned }) catch {
-                                self.gpa.free(owned);
-                            };
-                        }
+                    if (accum.finishEof() catch return) |frame| {
+                        self.queue.putOneUncancelable(self.io, frame) catch {
+                            if (frame == .line) self.gpa.free(frame.line);
+                        };
                     }
                     return;
                 },
@@ -107,61 +100,26 @@ pub const StdioTransport = struct {
             var start: usize = 0;
             for (avail, 0..) |b, i| {
                 if (b == '\n') {
-                    const seg = avail[start..i];
-                    if (!discarding_oversize) {
-                        if (line_buf.items.len + seg.len > self.max_line_bytes) {
-                            discarding_oversize = true;
-                            line_buf.clearRetainingCapacity();
-                        } else {
-                            line_buf.appendSlice(self.gpa, seg) catch {
-                                reader.interface.toss(n);
-                                return;
-                            };
-                        }
-                    }
-
-                    if (discarding_oversize) {
-                        self.queue.putOneUncancelable(self.io, .too_long) catch {
+                    const frame = accum.finishLine(avail[start..i]) catch {
+                        reader.interface.toss(n);
+                        return;
+                    };
+                    if (frame) |f| {
+                        self.queue.putOneUncancelable(self.io, f) catch {
+                            if (f == .line) self.gpa.free(f.line);
                             reader.interface.toss(n);
                             return;
                         };
-                        discarding_oversize = false;
-                        line_buf.clearRetainingCapacity();
-                    } else {
-                        var trimmed = line_buf.items;
-                        if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '\r') {
-                            trimmed = trimmed[0 .. trimmed.len - 1];
-                        }
-                        if (trimmed.len > 0) {
-                            const owned = self.gpa.dupe(u8, trimmed) catch {
-                                reader.interface.toss(n);
-                                return;
-                            };
-                            self.queue.putOneUncancelable(self.io, .{ .line = owned }) catch {
-                                self.gpa.free(owned);
-                                reader.interface.toss(n);
-                                return;
-                            };
-                        }
-                        line_buf.clearRetainingCapacity();
                     }
                     start = i + 1;
                 }
             }
 
             if (start < n) {
-                const tail = avail[start..n];
-                if (!discarding_oversize) {
-                    if (line_buf.items.len + tail.len > self.max_line_bytes) {
-                        discarding_oversize = true;
-                        line_buf.clearRetainingCapacity();
-                    } else {
-                        line_buf.appendSlice(self.gpa, tail) catch {
-                            reader.interface.toss(n);
-                            return;
-                        };
-                    }
-                }
+                accum.pushChunk(avail[start..n]) catch {
+                    reader.interface.toss(n);
+                    return;
+                };
             }
             reader.interface.toss(n);
         }
@@ -254,7 +212,7 @@ pub const StdioTransport = struct {
                     self.writeFrame(err_resp) catch break;
                 },
                 .line => |raw_line| {
-                    if (shouldRunAsync(raw_line)) {
+                    if (shouldRunAsync(raw_line) and workers.items.len < self.max_concurrent_tool_calls) {
                         const done = try self.gpa.create(std.atomic.Value(bool));
                         done.* = std.atomic.Value(bool).init(false);
                         const thread = std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
@@ -290,3 +248,99 @@ pub const StdioTransport = struct {
         }
     }
 };
+
+/// Bounded NDJSON line accumulator that strips a single trailing `\r` before
+/// enforcing `max_line_bytes`, so exact-limit Windows CRLF (`\r\n`) frames match
+/// Linux LF (`\n`) even when `\r` and `\n` arrive in separate pipe reads.
+const LineAccumulator = struct {
+    gpa: std.mem.Allocator,
+    max_line_bytes: usize,
+    buf: std.ArrayList(u8) = .empty,
+    discarding_oversize: bool = false,
+
+    fn init(gpa: std.mem.Allocator, max_line_bytes: usize) LineAccumulator {
+        return .{ .gpa = gpa, .max_line_bytes = max_line_bytes };
+    }
+
+    fn deinit(self: *LineAccumulator) void {
+        self.buf.deinit(self.gpa);
+    }
+
+    fn maxWithCr(self: *const LineAccumulator) usize {
+        return std.math.add(usize, self.max_line_bytes, 1) catch std.math.maxInt(usize);
+    }
+
+    fn pushChunk(self: *LineAccumulator, chunk: []const u8) std.mem.Allocator.Error!void {
+        if (self.discarding_oversize or chunk.len == 0) return;
+        const next_len = std.math.add(usize, self.buf.items.len, chunk.len) catch {
+            self.discarding_oversize = true;
+            self.buf.clearRetainingCapacity();
+            return;
+        };
+        if (next_len > self.maxWithCr() or (next_len > self.max_line_bytes and chunk[chunk.len - 1] != '\r')) {
+            self.discarding_oversize = true;
+            self.buf.clearRetainingCapacity();
+            return;
+        }
+        try self.buf.appendSlice(self.gpa, chunk);
+    }
+
+    fn finishLine(self: *LineAccumulator, seg: []const u8) std.mem.Allocator.Error!?IncomingFrame {
+        try self.pushChunk(seg);
+        if (self.discarding_oversize) {
+            self.discarding_oversize = false;
+            self.buf.clearRetainingCapacity();
+            return .too_long;
+        }
+        defer self.buf.clearRetainingCapacity();
+        var trimmed = self.buf.items;
+        if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '\r') {
+            trimmed = trimmed[0 .. trimmed.len - 1];
+        }
+        if (trimmed.len > self.max_line_bytes) return .too_long;
+        if (trimmed.len == 0) return null;
+        return .{ .line = try self.gpa.dupe(u8, trimmed) };
+    }
+
+    fn finishEof(self: *LineAccumulator) std.mem.Allocator.Error!?IncomingFrame {
+        if (self.discarding_oversize) {
+            self.discarding_oversize = false;
+            self.buf.clearRetainingCapacity();
+            return .too_long;
+        }
+        defer self.buf.clearRetainingCapacity();
+        if (self.buf.items.len == 0) return null;
+        var trimmed = self.buf.items;
+        if (trimmed.len > 0 and trimmed[trimmed.len - 1] == '\r') {
+            trimmed = trimmed[0 .. trimmed.len - 1];
+        }
+        if (trimmed.len > self.max_line_bytes) return .too_long;
+        if (trimmed.len == 0) return null;
+        return .{ .line = try self.gpa.dupe(u8, trimmed) };
+    }
+};
+
+test "stdio LineAccumulator handles exact max_line_bytes on LF, Windows CRLF, and split CRLF" {
+    const gpa = std.testing.allocator;
+    var acc = LineAccumulator.init(gpa, 8);
+    defer acc.deinit();
+
+    const f_lf = (try acc.finishLine("12345678")).?;
+    defer gpa.free(f_lf.line);
+    try std.testing.expectEqualStrings("12345678", f_lf.line);
+
+    const f_crlf = (try acc.finishLine("abcdefgh\r")).?;
+    defer gpa.free(f_crlf.line);
+    try std.testing.expectEqualStrings("abcdefgh", f_crlf.line);
+
+    try acc.pushChunk("ABCDEFGH\r");
+    const f_split = (try acc.finishLine("")).?;
+    defer gpa.free(f_split.line);
+    try std.testing.expectEqualStrings("ABCDEFGH", f_split.line);
+
+    const f_over = (try acc.finishLine("123456789")).?;
+    try std.testing.expectEqual(IncomingFrame.too_long, f_over);
+
+    const f_over_crlf = (try acc.finishLine("123456789\r")).?;
+    try std.testing.expectEqual(IncomingFrame.too_long, f_over_crlf);
+}
