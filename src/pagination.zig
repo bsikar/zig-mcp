@@ -61,3 +61,36 @@ pub fn paginateSlice(
         .next_cursor = next_cursor,
     };
 }
+
+test "pagination cursor round-trip and adversarial decode refusals" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 0, 1, 42, 65535, std.math.maxInt(u32), std.math.maxInt(usize) }) |off| {
+        const cur = try encodeCursor(gpa, off);
+        defer gpa.free(cur);
+        try std.testing.expectEqual(off, try decodeCursor(cur));
+    }
+
+    const bad_cursors = [_][]const u8{
+        "",
+        "!!!not-base64!!!",
+        "YQ",
+        "eDox",
+        "bzotMQ",
+        "bzo5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    };
+    for (bad_cursors) |bad| {
+        try std.testing.expectError(error.InvalidCursor, decodeCursor(bad));
+    }
+}
+
+test "paginateSlice handles maxInt(usize) page_size without integer overflow" {
+    const gpa = std.testing.allocator;
+    const items = [_]u8{ 10, 20, 30, 40 };
+    const cur1 = try encodeCursor(gpa, 1);
+    defer gpa.free(cur1);
+
+    const page = try paginateSlice(u8, gpa, &items, cur1, std.math.maxInt(usize));
+    try std.testing.expect(page.next_cursor == null);
+    try std.testing.expectEqualSlices(u8, &.{ 20, 30, 40 }, page.items);
+}
