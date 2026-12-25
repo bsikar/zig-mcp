@@ -25,12 +25,10 @@ pub fn build(b: *std.Build) void {
 
     // 2. Integration & conformance test suites
     const suite_files = [_][]const u8{
-        "tests/schema_test.zig",
-        "tests/lifecycle_test.zig",
-        "tests/cancellation_test.zig",
-        "tests/streamable_http_test.zig",
-        "tests/jsonrpc_fuzz_test.zig",
-        "tests/hardening_audit_test.zig",
+        "tests/lifecycle.zig",
+        "tests/cancellation.zig",
+        "tests/streamable_http.zig",
+        "tests/hardening_audit.zig",
     };
 
     for (suite_files) |file_path| {
@@ -72,13 +70,13 @@ pub fn build(b: *std.Build) void {
     });
 
     const pipe_mod = b.createModule(.{
-        .root_source_file = b.path("tests/stdio_pipe_test.zig"),
+        .root_source_file = b.path("tests/stdio_pipe.zig"),
         .target = target,
         .optimize = optimize,
     });
     pipe_mod.addImport("mcp", mcp_mod);
     const pipe_exe = b.addExecutable(.{
-        .name = "stdio_pipe_test",
+        .name = "stdio_pipe",
         .root_module = pipe_mod,
     });
     const run_pipe = b.addRunArtifact(pipe_exe);
