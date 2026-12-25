@@ -701,7 +701,6 @@ pub const StreamableHttpServer = struct {
                                 .{ .name = "content-type", .value = "text/event-stream" },
                                 .{ .name = "cache-control", .value = "no-cache" },
                                 .{ .name = "x-accel-buffering", .value = "no" },
-                                .{ .name = "x-accel-buffering", .value = "no" },
                                 .{ .name = "mcp-session-id", .value = sid_slice },
                                 .{ .name = "mcp-protocol-version", .value = protocol.PROTOCOL_VERSION },
                             },
