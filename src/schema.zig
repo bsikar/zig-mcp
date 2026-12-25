@@ -1,0 +1,348 @@
+const std = @import("std");
+
+pub const MAX_SCHEMA_DEPTH: usize = 8;
+pub const DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema";
+
+/// Verifies `T.mcp_meta` at comptime:
+/// - Ensures `mcp_meta` contains only recognized keys.
+/// - Ensures every field listed in `mcp_meta.fields` exists on `T` (`@hasField(T, name)`).
+/// - Ensures every per-field metadata struct contains only recognized keys.
+pub fn verifyMeta(comptime T: type) void {
+    if (@typeInfo(T) != .@"struct") return;
+    if (!@hasDecl(T, "mcp_meta")) return;
+
+    const meta = T.mcp_meta;
+    const MetaT = @TypeOf(meta);
+    const meta_info = @typeInfo(MetaT);
+    if (meta_info != .@"struct") {
+        @compileError("zig-mcp: mcp_meta on " ++ @typeName(T) ++ " must be a struct");
+    }
+
+    inline for (meta_info.@"struct".field_names) |mf_name| {
+        if (comptime std.mem.eql(u8, mf_name, "description")) {
+            // valid
+        } else if (comptime std.mem.eql(u8, mf_name, "title")) {
+            // valid
+        } else if (comptime std.mem.eql(u8, mf_name, "additional_properties")) {
+            // valid
+        } else if (comptime std.mem.eql(u8, mf_name, "fields")) {
+            const fields_meta = meta.fields;
+            const FieldsT = @TypeOf(fields_meta);
+            const fields_info = @typeInfo(FieldsT);
+            if (fields_info != .@"struct") {
+                @compileError("zig-mcp: mcp_meta.fields on " ++ @typeName(T) ++ " must be a struct");
+            }
+            inline for (fields_info.@"struct".field_names) |fm_name| {
+                if (!@hasField(T, fm_name)) {
+                    @compileError("zig-mcp: mcp_meta.fields references unknown field '" ++ fm_name ++ "' on " ++ @typeName(T));
+                }
+                const fmeta = @field(fields_meta, fm_name);
+                const FMetaT = @TypeOf(fmeta);
+                const fmeta_info = @typeInfo(FMetaT);
+                if (fmeta_info != .@"struct") {
+                    @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ " on " ++ @typeName(T) ++ " must be a struct");
+                }
+                inline for (fmeta_info.@"struct".field_names) |fk_name| {
+                    const ok = comptime (std.mem.eql(u8, fk_name, "description") or
+                        std.mem.eql(u8, fk_name, "title") or
+                        std.mem.eql(u8, fk_name, "format") or
+                        std.mem.eql(u8, fk_name, "minimum") or
+                        std.mem.eql(u8, fk_name, "maximum") or
+                        std.mem.eql(u8, fk_name, "min_length") or
+                        std.mem.eql(u8, fk_name, "max_length") or
+                        std.mem.eql(u8, fk_name, "pattern"));
+                    if (!ok) {
+                        @compileError("zig-mcp: unsupported mcp_meta field attribute '" ++ fk_name ++ "' on " ++ @typeName(T) ++ "." ++ fm_name);
+                    }
+                }
+            }
+        } else {
+            @compileError("zig-mcp: unsupported mcp_meta attribute '" ++ mf_name ++ "' on " ++ @typeName(T));
+        }
+    }
+}
+
+fn comptimeEscapeJsonString(comptime s: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "\"";
+        for (s) |c| {
+            switch (c) {
+                '"' => out = out ++ "\\\"",
+                '\\' => out = out ++ "\\\\",
+                '\n' => out = out ++ "\\n",
+                '\r' => out = out ++ "\\r",
+                '\t' => out = out ++ "\\t",
+                else => {
+                    if (c < 0x20) {
+                        out = out ++ std.fmt.comptimePrint("\\u{x:0>4}", .{c});
+                    } else {
+                        out = out ++ &[_]u8{c};
+                    }
+                },
+            }
+        }
+        return out ++ "\"";
+    }
+}
+
+fn comptimeFormatValue(comptime v: anytype) []const u8 {
+    comptime {
+        const T = @TypeOf(v);
+        return switch (@typeInfo(T)) {
+            .bool => if (v) "true" else "false",
+            .int, .comptime_int => std.fmt.comptimePrint("{d}", .{v}),
+            .float, .comptime_float => std.fmt.comptimePrint("{d}", .{v}),
+            .@"enum", .enum_literal => comptimeEscapeJsonString(@tagName(v)),
+            .optional => if (v) |inner| comptimeFormatValue(inner) else "null",
+            .pointer => |ptr| blk: {
+                if (ptr.size == .slice and ptr.child == u8) {
+                    break :blk comptimeEscapeJsonString(v);
+                }
+                if (ptr.size == .one) {
+                    const child_info = @typeInfo(ptr.child);
+                    if (child_info == .array and child_info.array.child == u8) {
+                        break :blk comptimeEscapeJsonString(v);
+                    }
+                }
+                @compileError("zig-mcp: unsupported default value type in schema: " ++ @typeName(T));
+            },
+            else => @compileError("zig-mcp: unsupported default value type in schema: " ++ @typeName(T)),
+        };
+    }
+}
+
+fn isComptimeDefaultSerializable(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .comptime_int, .float, .comptime_float, .@"enum" => true,
+        .optional => |opt| isComptimeDefaultSerializable(opt.child),
+        .pointer => |ptr| ptr.size == .slice and ptr.child == u8,
+        else => false,
+    };
+}
+
+fn comptimeFormatTagOrString(comptime v: anytype) []const u8 {
+    comptime {
+        const T = @TypeOf(v);
+        return switch (@typeInfo(T)) {
+            .enum_literal, .@"enum" => @tagName(v),
+            .pointer => v,
+            else => @compileError("zig-mcp: format must be an enum literal or string"),
+        };
+    }
+}
+
+fn fieldMetaExtra(comptime Parent: type, comptime field_name: []const u8) []const u8 {
+    comptime {
+        if (!@hasDecl(Parent, "mcp_meta")) return "";
+        const meta = Parent.mcp_meta;
+        const MetaT = @TypeOf(meta);
+        if (!@hasField(MetaT, "fields")) return "";
+        const FieldsT = @TypeOf(meta.fields);
+        if (!@hasField(FieldsT, field_name)) return "";
+        const fm = @field(meta.fields, field_name);
+        const FM = @TypeOf(fm);
+
+        var extra: []const u8 = "";
+        if (@hasField(FM, "title")) {
+            extra = extra ++ ",\"title\":" ++ comptimeEscapeJsonString(fm.title);
+        }
+        if (@hasField(FM, "description")) {
+            extra = extra ++ ",\"description\":" ++ comptimeEscapeJsonString(fm.description);
+        }
+        if (@hasField(FM, "format")) {
+            extra = extra ++ ",\"format\":" ++ comptimeEscapeJsonString(comptimeFormatTagOrString(fm.format));
+        }
+        if (@hasField(FM, "minimum")) {
+            extra = extra ++ ",\"minimum\":" ++ comptimeFormatValue(fm.minimum);
+        }
+        if (@hasField(FM, "maximum")) {
+            extra = extra ++ ",\"maximum\":" ++ comptimeFormatValue(fm.maximum);
+        }
+        if (@hasField(FM, "min_length")) {
+            extra = extra ++ ",\"minLength\":" ++ comptimeFormatValue(fm.min_length);
+        }
+        if (@hasField(FM, "max_length")) {
+            extra = extra ++ ",\"maxLength\":" ++ comptimeFormatValue(fm.max_length);
+        }
+        if (@hasField(FM, "pattern")) {
+            extra = extra ++ ",\"pattern\":" ++ comptimeEscapeJsonString(fm.pattern);
+        }
+        return extra;
+    }
+}
+
+fn fieldMetaHasKey(comptime Parent: type, comptime field_name: []const u8, comptime key: []const u8) bool {
+    if (!@hasDecl(Parent, "mcp_meta")) return false;
+    const meta = Parent.mcp_meta;
+    const MetaT = @TypeOf(meta);
+    if (!@hasField(MetaT, "fields")) return false;
+    const FieldsT = @TypeOf(meta.fields);
+    if (!@hasField(FieldsT, field_name)) return false;
+    const fm = @field(meta.fields, field_name);
+    return @hasField(@TypeOf(fm), key);
+}
+
+fn generateSchemaInner(comptime T: type, comptime depth: usize, comptime include_dollar_schema: bool, comptime extra_kv: []const u8, comptime omit_int_bounds: struct { min: bool = false, max: bool = false }) []const u8 {
+    comptime {
+        if (depth > MAX_SCHEMA_DEPTH) {
+            @compileError("zig-mcp: schema nesting depth exceeded MAX_SCHEMA_DEPTH (" ++ std.fmt.comptimePrint("{d}", .{MAX_SCHEMA_DEPTH}) ++ ") for type " ++ @typeName(T));
+        }
+
+        const dollar_prefix = if (include_dollar_schema)
+            "\"$schema\":" ++ comptimeEscapeJsonString(DRAFT_2020_12_URI) ++ ","
+        else
+            "";
+
+        if (T == std.json.Value) {
+            if (include_dollar_schema) {
+                return "{" ++ "\"$schema\":" ++ comptimeEscapeJsonString(DRAFT_2020_12_URI) ++ extra_kv ++ "}";
+            }
+            if (extra_kv.len > 0) {
+                return "{" ++ extra_kv[1..] ++ "}";
+            }
+            return "{}";
+        }
+
+        if (T == void) {
+            return "{" ++ dollar_prefix ++ "\"type\":\"object\",\"properties\":{},\"additionalProperties\":false" ++ extra_kv ++ "}";
+        }
+
+        const info = @typeInfo(T);
+        switch (info) {
+            .bool => return "{" ++ dollar_prefix ++ "\"type\":\"boolean\"" ++ extra_kv ++ "}",
+            .int => |int_info| {
+                var body: []const u8 = dollar_prefix ++ "\"type\":\"integer\"";
+                if (int_info.bits <= 64) {
+                    if (!omit_int_bounds.min) {
+                        const min_val = std.math.minInt(T);
+                        body = body ++ ",\"minimum\":" ++ std.fmt.comptimePrint("{d}", .{min_val});
+                    }
+                    if (!omit_int_bounds.max) {
+                        const max_val = std.math.maxInt(T);
+                        body = body ++ ",\"maximum\":" ++ std.fmt.comptimePrint("{d}", .{max_val});
+                    }
+                }
+                return "{" ++ body ++ extra_kv ++ "}";
+            },
+            .float => return "{" ++ dollar_prefix ++ "\"type\":\"number\"" ++ extra_kv ++ "}",
+            .optional => |opt| return generateSchemaInner(opt.child, depth, include_dollar_schema, extra_kv, omit_int_bounds),
+            .@"enum" => |en| {
+                var vals: []const u8 = "";
+                for (en.field_names, 0..) |fname, i| {
+                    if (i > 0) vals = vals ++ ",";
+                    vals = vals ++ comptimeEscapeJsonString(fname);
+                }
+                return "{" ++ dollar_prefix ++ "\"type\":\"string\",\"enum\":[" ++ vals ++ "]" ++ extra_kv ++ "}";
+            },
+            .pointer => |ptr| {
+                if (ptr.size == .slice and ptr.child == u8) {
+                    return "{" ++ dollar_prefix ++ "\"type\":\"string\"" ++ extra_kv ++ "}";
+                }
+                if (ptr.size == .slice) {
+                    const item_schema = generateSchemaInner(ptr.child, depth + 1, false, "", .{});
+                    return "{" ++ dollar_prefix ++ "\"type\":\"array\",\"items\":" ++ item_schema ++ extra_kv ++ "}";
+                }
+                @compileError("zig-mcp: unsupported pointer type for JSON Schema: " ++ @typeName(T));
+            },
+            .array => |arr| {
+                const item_schema = generateSchemaInner(arr.child, depth + 1, false, "", .{});
+                const n_str = std.fmt.comptimePrint("{d}", .{arr.len});
+                return "{" ++ dollar_prefix ++ "\"type\":\"array\",\"items\":" ++ item_schema ++ ",\"minItems\":" ++ n_str ++ ",\"maxItems\":" ++ n_str ++ extra_kv ++ "}";
+            },
+            .@"struct" => |st| {
+                verifyMeta(T);
+
+                var header: []const u8 = dollar_prefix ++ "\"type\":\"object\"";
+                var additional_props: bool = false;
+                if (@hasDecl(T, "mcp_meta")) {
+                    const meta = T.mcp_meta;
+                    const MetaT = @TypeOf(meta);
+                    if (@hasField(MetaT, "title")) {
+                        header = header ++ ",\"title\":" ++ comptimeEscapeJsonString(meta.title);
+                    }
+                    if (@hasField(MetaT, "description")) {
+                        header = header ++ ",\"description\":" ++ comptimeEscapeJsonString(meta.description);
+                    }
+                    if (@hasField(MetaT, "additional_properties")) {
+                        additional_props = meta.additional_properties;
+                    }
+                }
+
+                var props: []const u8 = "";
+                var reqs: []const u8 = "";
+                var req_count: usize = 0;
+
+                for (st.field_names, st.field_types, st.field_attrs, 0..) |fname, ftype, fattr, i| {
+                    if (i > 0) props = props ++ ",";
+
+                    var f_extra: []const u8 = fieldMetaExtra(T, fname);
+                    const has_default = fattr.default_value_ptr != null;
+                    const is_optional = @typeInfo(ftype) == .optional;
+
+                    if (has_default and isComptimeDefaultSerializable(ftype)) {
+                        const def_val = fattr.defaultValue(ftype).?;
+                        if (!is_optional or def_val != null) {
+                            f_extra = f_extra ++ ",\"default\":" ++ comptimeFormatValue(def_val);
+                        }
+                    }
+
+                    const omit_min = fieldMetaHasKey(T, fname, "minimum");
+                    const omit_max = fieldMetaHasKey(T, fname, "maximum");
+
+                    const f_schema = generateSchemaInner(ftype, depth + 1, false, f_extra, .{
+                        .min = omit_min,
+                        .max = omit_max,
+                    });
+                    props = props ++ comptimeEscapeJsonString(fname) ++ ":" ++ f_schema;
+
+                    if (!is_optional and !has_default) {
+                        if (req_count > 0) reqs = reqs ++ ",";
+                        reqs = reqs ++ comptimeEscapeJsonString(fname);
+                        req_count += 1;
+                    }
+                }
+
+                var out: []const u8 = "{" ++ header ++ ",\"properties\":{" ++ props ++ "}";
+                if (req_count > 0) {
+                    out = out ++ ",\"required\":[" ++ reqs ++ "]";
+                }
+                out = out ++ ",\"additionalProperties\":" ++ (if (additional_props) "true" else "false") ++ extra_kv ++ "}";
+                return out;
+            },
+            .@"union" => |un| {
+                if (un.tag_type == null) {
+                    @compileError("zig-mcp: untagged unions are not supported in JSON Schema: " ++ @typeName(T));
+                }
+                var variants: []const u8 = "";
+                for (un.field_names, un.field_types, 0..) |fname, ftype, i| {
+                    if (i > 0) variants = variants ++ ",";
+                    if (ftype == void) {
+                        variants = variants ++ "{\"const\":" ++ comptimeEscapeJsonString(fname) ++ "}";
+                    } else {
+                        const payload_schema = generateSchemaInner(ftype, depth + 1, false, "", .{});
+                        const name_q = comptimeEscapeJsonString(fname);
+                        variants = variants ++ "{\"type\":\"object\",\"properties\":{" ++ name_q ++ ":" ++ payload_schema ++ "},\"required\":[" ++ name_q ++ "],\"additionalProperties\":false}";
+                    }
+                }
+                return "{" ++ dollar_prefix ++ "\"oneOf\":[" ++ variants ++ "]" ++ extra_kv ++ "}";
+            },
+            else => @compileError("zig-mcp: unsupported type for JSON Schema: " ++ @typeName(T)),
+        }
+    }
+}
+
+/// Generates a Draft 2020-12 JSON Schema string at comptime for `T`, including `$schema`.
+pub fn generateRootSchema(comptime T: type) []const u8 {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        return generateSchemaInner(T, 0, true, "", .{});
+    }
+}
+
+/// Generates a JSON Schema fragment string at comptime for `T` without `$schema`.
+pub fn generateSchema(comptime T: type) []const u8 {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        return generateSchemaInner(T, 0, false, "", .{});
+    }
+}

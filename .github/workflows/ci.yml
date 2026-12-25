@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            zig_arch: x86_64-linux
+            ext: tar.xz
+          - os: windows-latest
+            zig_arch: x86_64-windows
+            ext: zip
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.0 (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ZIG_VER="0.17.0"
+          URL="https://ziglang.org/download/${ZIG_VER}/zig-${{ matrix.zig_arch }}-${ZIG_VER}.${{ matrix.ext }}"
+          curl -fsSL "$URL" -o zig.tar.xz
+          mkdir -p "$HOME/zig"
+          tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: Install Zig 0.17.0 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "0.17.0"
+          $url = "https://ziglang.org/download/$ver/zig-${{ matrix.zig_arch }}-$ver.${{ matrix.ext }}"
+          Invoke-WebRequest -Uri $url -OutFile zig.zip
+          Expand-Archive -Path zig.zip -DestinationPath "$env:USERPROFILE\zig-extract" -Force
+          $dir = Get-ChildItem "$env:USERPROFILE\zig-extract" | Select-Object -First 1
+          "$($dir.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify Zig version & formatting
+        run: |
+          zig version
+          zig fmt --check src tests build.zig
+
+      - name: Run zig build test
+        run: zig build test --summary all
