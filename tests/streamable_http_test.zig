@@ -425,4 +425,20 @@ test "Streamable HTTP security checks, CSPRNG session binding, POST SSE, GET Las
         defer resp_404.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 404), resp_404.status);
     }
+
+    // 14. Thread reclamation check: 20 sequential connections must be actively reaped before stop().
+    {
+        const bad_req = try std.fmt.allocPrint(
+            gpa,
+            "GET /missing HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n",
+            .{port},
+        );
+        defer gpa.free(bad_req);
+        for (0..20) |_| {
+            var r = try rawHttpRequest(gpa, io, port, bad_req);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 404), r.status);
+        }
+        try std.testing.expect(http_srv.reaped_connections.load(.monotonic) >= 15);
+    }
 }

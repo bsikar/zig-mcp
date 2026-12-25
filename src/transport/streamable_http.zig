@@ -246,6 +246,8 @@ pub const StreamableHttpServer = struct {
 
     sessions_mutex: std.Io.Mutex = .init,
     sessions: std.ArrayList(*Session) = .empty,
+    reaped_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     /// Validates configuration (including mandatory auth on non-loopback binds) without binding yet.
     pub fn init(
@@ -336,33 +338,71 @@ pub const StreamableHttpServer = struct {
         return error.SessionNotFound;
     }
 
-    /// Accepts and handles connections until `stop()` is called.
+    const ConnSlot = struct {
+        thread: std.Thread,
+        done: *std.atomic.Value(bool),
+    };
+
+    fn reapFinishedConnections(self: *StreamableHttpServer, conns: *std.ArrayList(ConnSlot)) void {
+        var i: usize = 0;
+        while (i < conns.items.len) {
+            if (conns.items[i].done.load(.acquire)) {
+                const slot = conns.swapRemove(i);
+                slot.thread.join();
+                self.gpa.destroy(slot.done);
+                _ = self.reaped_connections.fetchAdd(1, .monotonic);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Accepts and handles connections until `stop()` is called, reclaiming finished
+    /// connection threads on each loop iteration so long-running servers never leak OS threads.
     pub fn serve(self: *StreamableHttpServer) !void {
-        var threads: std.ArrayList(std.Thread) = .empty;
+        var conns: std.ArrayList(ConnSlot) = .empty;
         defer {
-            for (threads.items) |t| t.join();
-            threads.deinit(self.gpa);
+            for (conns.items) |slot| {
+                slot.thread.join();
+                self.gpa.destroy(slot.done);
+            }
+            conns.deinit(self.gpa);
         }
 
         while (!self.stopping.load(.acquire)) {
+            self.reapFinishedConnections(&conns);
             const ns = &(self.net_server orelse break);
             const stream = ns.accept(self.io) catch {
                 if (self.stopping.load(.acquire)) break;
                 continue;
             };
+            self.reapFinishedConnections(&conns);
             if (self.stopping.load(.acquire)) {
                 stream.close(self.io);
                 break;
             }
-            const t = std.Thread.spawn(.{}, handleConnectionThread, .{ self, stream }) catch {
+            const done = self.gpa.create(std.atomic.Value(bool)) catch {
                 stream.close(self.io);
                 continue;
             };
-            try threads.append(self.gpa, t);
+            done.* = std.atomic.Value(bool).init(false);
+            const t = std.Thread.spawn(.{}, handleConnectionThread, .{ self, stream, done }) catch {
+                self.gpa.destroy(done);
+                stream.close(self.io);
+                continue;
+            };
+            conns.append(self.gpa, .{ .thread = t, .done = done }) catch {
+                t.join();
+                self.gpa.destroy(done);
+                continue;
+            };
         }
     }
 
-    fn handleConnectionThread(self: *StreamableHttpServer, stream: std.Io.net.Stream) void {
+    fn handleConnectionThread(self: *StreamableHttpServer, stream: std.Io.net.Stream, done: *std.atomic.Value(bool)) void {
+        _ = self.active_connections.fetchAdd(1, .monotonic);
+        defer _ = self.active_connections.fetchSub(1, .monotonic);
+        defer done.store(true, .release);
         defer stream.close(self.io);
 
         var read_buf: [8192]u8 = undefined;
@@ -465,6 +505,7 @@ pub const StreamableHttpServer = struct {
         self.sessions_mutex.unlock(self.io);
 
         if (removed) |s| {
+            self.mcp_server.cancelSession(&s.id, "session deleted");
             s.close(self.io);
             s.release(self.gpa);
             return .deleted;

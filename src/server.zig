@@ -90,9 +90,14 @@ pub const Server = struct {
         return true;
     }
 
-    /// Triggers cancellation for an in-flight request ID.
-    pub fn cancelRequest(self: *Server, id: jsonrpc.Id, reason: ?[]const u8) bool {
-        return self.cancel_registry.cancel(self.io, id, reason);
+    /// Triggers cancellation for an in-flight request scoped to `(session_id, id)`.
+    pub fn cancelRequest(self: *Server, session_id: ?[]const u8, id: jsonrpc.Id, reason: ?[]const u8) bool {
+        return self.cancel_registry.cancel(self.io, session_id, id, reason);
+    }
+
+    /// Cancels all in-flight requests belonging to `session_id`.
+    pub fn cancelSession(self: *Server, session_id: ?[]const u8, reason: ?[]const u8) void {
+        self.cancel_registry.cancelSession(self.io, session_id, reason);
     }
 
     /// Processes a single incoming raw JSON-RPC message.
@@ -155,7 +160,7 @@ pub const Server = struct {
                 (if (rv == .string) rv.string else null)
             else
                 null;
-            _ = self.cancel_registry.cancel(self.io, rid, reason);
+            _ = self.cancel_registry.cancel(self.io, opts.session_id, rid, reason);
             return;
         }
     }
@@ -187,8 +192,8 @@ pub const Server = struct {
             );
         }
 
-        const cancel_tok = try self.cancel_registry.register(self.io, req.id);
-        defer self.cancel_registry.unregister(self.io, req.id);
+        const cancel_tok = try self.cancel_registry.register(self.io, opts.session_id, req.id);
+        defer self.cancel_registry.unregister(self.io, opts.session_id, req.id);
 
         var ctx = router_mod.RequestContext{
             .gpa = self.gpa,

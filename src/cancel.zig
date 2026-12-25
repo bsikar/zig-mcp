@@ -58,9 +58,18 @@ pub const CancelToken = struct {
     }
 };
 
-/// Thread-safe registry tracking active in-flight requests by JSON-RPC ID.
+fn sessionEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |sa| {
+        if (b) |sb| return std.mem.eql(u8, sa, sb);
+        return false;
+    }
+    return b == null;
+}
+
+/// Thread-safe registry tracking active in-flight requests scoped by `(session_id, request_id)`.
 pub const CancelRegistry = struct {
     const Entry = struct {
+        session_id: ?[]u8,
         id: jsonrpc.Id,
         owned_str: ?[]u8,
         state: *CancelState,
@@ -76,16 +85,25 @@ pub const CancelRegistry = struct {
 
     pub fn deinit(self: *CancelRegistry) void {
         for (self.entries.items) |entry| {
+            if (entry.session_id) |sid| self.gpa.free(sid);
             if (entry.owned_str) |s| self.gpa.free(s);
             self.gpa.destroy(entry.state);
         }
         self.entries.deinit(self.gpa);
     }
 
-    pub fn register(self: *CancelRegistry, io: std.Io, id: jsonrpc.Id) std.mem.Allocator.Error!CancelToken {
+    pub fn register(
+        self: *CancelRegistry,
+        io: std.Io,
+        session_id: ?[]const u8,
+        id: jsonrpc.Id,
+    ) std.mem.Allocator.Error!CancelToken {
         const state = try self.gpa.create(CancelState);
         errdefer self.gpa.destroy(state);
         state.* = .{};
+
+        const owned_sid: ?[]u8 = if (session_id) |sid| try self.gpa.dupe(u8, sid) else null;
+        errdefer if (owned_sid) |sid| self.gpa.free(sid);
 
         const owned_str: ?[]u8 = switch (id) {
             .str => |s| try self.gpa.dupe(u8, s),
@@ -98,6 +116,7 @@ pub const CancelRegistry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         try self.entries.append(self.gpa, .{
+            .session_id = owned_sid,
             .id = stored_id,
             .owned_str = owned_str,
             .state = state,
@@ -105,16 +124,32 @@ pub const CancelRegistry = struct {
         return .{ .state = state, .io = io };
     }
 
-    pub fn cancel(self: *CancelRegistry, io: std.Io, id: jsonrpc.Id, reason: ?[]const u8) bool {
+    pub fn cancel(
+        self: *CancelRegistry,
+        io: std.Io,
+        session_id: ?[]const u8,
+        id: jsonrpc.Id,
+        reason: ?[]const u8,
+    ) bool {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.entries.items) |entry| {
-            if (entry.id.eql(id)) {
+            if (sessionEql(entry.session_id, session_id) and entry.id.eql(id)) {
                 entry.state.cancel(io, reason);
                 return true;
             }
         }
         return false;
+    }
+
+    pub fn cancelSession(self: *CancelRegistry, io: std.Io, session_id: ?[]const u8, reason: ?[]const u8) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.entries.items) |entry| {
+            if (sessionEql(entry.session_id, session_id)) {
+                entry.state.cancel(io, reason);
+            }
+        }
     }
 
     pub fn cancelAll(self: *CancelRegistry, io: std.Io, reason: ?[]const u8) void {
@@ -125,13 +160,15 @@ pub const CancelRegistry = struct {
         }
     }
 
-    pub fn unregister(self: *CancelRegistry, io: std.Io, id: jsonrpc.Id) void {
+    pub fn unregister(self: *CancelRegistry, io: std.Io, session_id: ?[]const u8, id: jsonrpc.Id) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         var i: usize = 0;
         while (i < self.entries.items.len) : (i += 1) {
-            if (self.entries.items[i].id.eql(id)) {
+            const e = self.entries.items[i];
+            if (sessionEql(e.session_id, session_id) and e.id.eql(id)) {
                 const entry = self.entries.swapRemove(i);
+                if (entry.session_id) |sid| self.gpa.free(sid);
                 if (entry.owned_str) |s| self.gpa.free(s);
                 self.gpa.destroy(entry.state);
                 return;

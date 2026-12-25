@@ -27,4 +27,7 @@ pub fn main(init: std.process.Init) !void {
 
     var transport = mcp.StdioTransport.init(gpa, io, .{});
     try transport.serve(&server);
+    if (transport.reaped_workers.load(.monotonic) == 0) {
+        return error.NoWorkersReaped;
+    }
 }

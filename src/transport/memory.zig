@@ -15,6 +15,7 @@ pub const MemoryTransport = struct {
     s2c: std.Io.Queue([]u8) = undefined,
 
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    reaped_workers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!*MemoryTransport {
         const self = try gpa.create(MemoryTransport);
@@ -82,14 +83,21 @@ pub const MemoryTransport = struct {
         try self.sendToClient(raw_json);
     }
 
+    const WorkerSlot = struct {
+        thread: std.Thread,
+        done: *std.atomic.Value(bool),
+    };
+
     const WorkerArgs = struct {
         transport: *MemoryTransport,
         server: *server_mod.Server,
         raw_msg: []u8,
         principal: ?[]const u8,
+        done: *std.atomic.Value(bool),
     };
 
     fn workerMain(args: WorkerArgs) void {
+        defer args.done.store(true, .release);
         defer args.transport.gpa.free(args.raw_msg);
         const maybe_resp = args.server.handleMessage(args.raw_msg, .{
             .principal = args.principal,
@@ -101,6 +109,20 @@ pub const MemoryTransport = struct {
         }
     }
 
+    fn reapFinishedWorkers(self: *MemoryTransport, workers: *std.ArrayList(WorkerSlot)) void {
+        var i: usize = 0;
+        while (i < workers.items.len) {
+            if (workers.items[i].done.load(.acquire)) {
+                const slot = workers.swapRemove(i);
+                slot.thread.join();
+                self.gpa.destroy(slot.done);
+                _ = self.reaped_workers.fetchAdd(1, .monotonic);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn shouldRunAsync(raw_msg: []const u8) bool {
         // Dispatch `tools/call` on a worker thread so `notifications/cancelled`
         // arriving on the transport thread takes effect immediately.
@@ -109,24 +131,33 @@ pub const MemoryTransport = struct {
 
     /// Runs the MCP server loop on this transport until `c2s` is closed.
     pub fn serve(self: *MemoryTransport, server: *server_mod.Server, principal: ?[]const u8) !void {
-        var workers: std.ArrayList(std.Thread) = .empty;
+        var workers: std.ArrayList(WorkerSlot) = .empty;
         defer {
-            for (workers.items) |t| t.join();
+            for (workers.items) |slot| {
+                slot.thread.join();
+                self.gpa.destroy(slot.done);
+            }
             workers.deinit(self.gpa);
         }
 
         while (true) {
+            self.reapFinishedWorkers(&workers);
             const raw_msg = self.recvFromClient() catch |err| switch (err) {
                 error.Closed, error.Canceled => break,
             };
+            self.reapFinishedWorkers(&workers);
 
             if (shouldRunAsync(raw_msg)) {
+                const done = try self.gpa.create(std.atomic.Value(bool));
+                done.* = std.atomic.Value(bool).init(false);
                 const thread = std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
                     .transport = self,
                     .server = server,
                     .raw_msg = raw_msg,
                     .principal = principal,
+                    .done = done,
                 }}) catch {
+                    self.gpa.destroy(done);
                     // Fallback inline if thread spawn fails.
                     defer self.gpa.free(raw_msg);
                     if (try server.handleMessage(raw_msg, .{
@@ -138,7 +169,7 @@ pub const MemoryTransport = struct {
                     }
                     continue;
                 };
-                try workers.append(self.gpa, thread);
+                try workers.append(self.gpa, .{ .thread = thread, .done = done });
             } else {
                 defer self.gpa.free(raw_msg);
                 if (try server.handleMessage(raw_msg, .{

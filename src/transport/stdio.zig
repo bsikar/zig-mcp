@@ -31,6 +31,7 @@ pub const StdioTransport = struct {
     write_mutex: std.Io.Mutex = .init,
     queue_buf: [64]IncomingFrame = undefined,
     queue: std.Io.Queue(IncomingFrame) = undefined,
+    reaped_workers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, config: StdioConfig) StdioTransport {
         return .{
@@ -166,13 +167,20 @@ pub const StdioTransport = struct {
         }
     }
 
+    const WorkerSlot = struct {
+        thread: std.Thread,
+        done: *std.atomic.Value(bool),
+    };
+
     const WorkerArgs = struct {
         transport: *StdioTransport,
         server: *server_mod.Server,
         raw_line: []u8,
+        done: *std.atomic.Value(bool),
     };
 
     fn workerMain(args: WorkerArgs) void {
+        defer args.done.store(true, .release);
         defer args.transport.gpa.free(args.raw_line);
         const maybe_resp = args.server.handleMessage(args.raw_line, .{
             .principal = args.transport.principal,
@@ -181,6 +189,20 @@ pub const StdioTransport = struct {
         if (maybe_resp) |resp| {
             defer args.transport.gpa.free(resp);
             args.transport.writeFrame(resp) catch {};
+        }
+    }
+
+    fn reapFinishedWorkers(self: *StdioTransport, workers: *std.ArrayList(WorkerSlot)) void {
+        var i: usize = 0;
+        while (i < workers.items.len) {
+            if (workers.items[i].done.load(.acquire)) {
+                const slot = workers.swapRemove(i);
+                slot.thread.join();
+                self.gpa.destroy(slot.done);
+                _ = self.reaped_workers.fetchAdd(1, .monotonic);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -193,11 +215,14 @@ pub const StdioTransport = struct {
         self.queue = .init(&self.queue_buf);
 
         const reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{self});
-        var workers: std.ArrayList(std.Thread) = .empty;
+        var workers: std.ArrayList(WorkerSlot) = .empty;
         defer {
             self.queue.close(self.io);
             reader_thread.join();
-            for (workers.items) |t| t.join();
+            for (workers.items) |slot| {
+                slot.thread.join();
+                self.gpa.destroy(slot.done);
+            }
             workers.deinit(self.gpa);
             // Free any unread lines in queue.
             while (self.queue.getOneUncancelable(self.io)) |frame| {
@@ -209,9 +234,11 @@ pub const StdioTransport = struct {
         }
 
         while (true) {
+            self.reapFinishedWorkers(&workers);
             const frame = self.queue.getOne(self.io) catch |err| switch (err) {
                 error.Closed, error.Canceled => break,
             };
+            self.reapFinishedWorkers(&workers);
 
             switch (frame) {
                 .read_error => break,
@@ -228,11 +255,15 @@ pub const StdioTransport = struct {
                 },
                 .line => |raw_line| {
                     if (shouldRunAsync(raw_line)) {
+                        const done = try self.gpa.create(std.atomic.Value(bool));
+                        done.* = std.atomic.Value(bool).init(false);
                         const thread = std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
                             .transport = self,
                             .server = server,
                             .raw_line = raw_line,
+                            .done = done,
                         }}) catch {
+                            self.gpa.destroy(done);
                             defer self.gpa.free(raw_line);
                             if (try server.handleMessage(raw_line, .{
                                 .principal = self.principal,
@@ -243,7 +274,7 @@ pub const StdioTransport = struct {
                             }
                             continue;
                         };
-                        try workers.append(self.gpa, thread);
+                        try workers.append(self.gpa, .{ .thread = thread, .done = done });
                     } else {
                         defer self.gpa.free(raw_line);
                         if (try server.handleMessage(raw_line, .{

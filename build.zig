@@ -1,13 +1,15 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
-
     // Pure target-agnostic module (zero-option rule for Zig 0.17.0 diamond deduplication).
     const mcp_mod = b.addModule("mcp", .{
         .root_source_file = b.path("src/root.zig"),
     });
+
+    if (b.dep_prefix.len != 0) return;
+
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
 
     const test_step = b.step("test", "Run zig-mcp unit, conformance, security, fuzz, and pipe latency tests");
 
