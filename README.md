@@ -5,15 +5,6 @@ used by [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator),
 [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware), and
 [bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader).
 
-## Features
-
-- Full MCP `2025-11-25` lifecycle and primitives (tools, resources, resource templates, prompts, completions, logging, progress, cancellation, pagination)
-- Comptime Draft 2020-12 JSON Schema generation with `mcp_meta` compile-time field verification
-- Bounded iterative JSON-RPC 2.0 parser (`max_depth`, `max_keys`, `max_array_items`, streaming `max_bytes` before parse)
-- Cross-platform NDJSON stdio transport (dedicated blocking stdin reader thread + `std.Io.Queue`, LF/CRLF-parity `max_line_bytes`, bounded concurrent tool-call workers)
-- Streamable HTTP `/mcp` transport with SSE (`X-Accel-Buffering: no`), `Last-Event-ID` resume, 256-bit CSPRNG `Mcp-Session-Id`, `Origin`/`Host`/`Sec-Fetch-Site` validation, `?token=`/`?access_token=` rejection, and mandatory non-loopback `auth_callback`
-- In-memory duplex transport + `mcp.Client` for deterministic testing
-
 ## How to Use
 
 Fetch and pin `v0.1.1` in `build.zig.zon` (`.fingerprint = 0x1c29ab0b7cd289da`, `.dependencies = .{}`):
@@ -70,6 +61,15 @@ pub fn main(init: std.process.Init) !void {
     try transport.serve(&server);
 }
 ```
+
+## Features
+
+- Full MCP `2025-11-25` lifecycle and primitives (tools, resources, resource templates, prompts, completions, logging, progress, cancellation, pagination)
+- Comptime Draft 2020-12 JSON Schema generation with `mcp_meta` compile-time field verification
+- Bounded iterative JSON-RPC 2.0 parser (`max_depth`, `max_keys`, `max_array_items`, streaming `max_bytes` before parse)
+- Cross-platform NDJSON stdio transport (dedicated blocking stdin reader thread + `std.Io.Queue`, LF/CRLF-parity `max_line_bytes`, bounded concurrent tool-call workers)
+- Streamable HTTP `/mcp` transport with SSE (`X-Accel-Buffering: no`), `Last-Event-ID` resume, 256-bit CSPRNG `Mcp-Session-Id`, `Origin`/`Host`/`Sec-Fetch-Site` validation, `?token=`/`?access_token=` rejection, and mandatory non-loopback `auth_callback`
+- In-memory duplex transport + `mcp.Client` for deterministic testing
 
 ## Testing
 
