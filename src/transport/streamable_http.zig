@@ -124,11 +124,12 @@ fn generateSessionId(io: std.Io) ![64]u8 {
 
 fn hasQueryTokenParam(target: []const u8) bool {
     const qmark = std.mem.indexOfScalar(u8, target, '?') orelse return false;
-    const query = target[qmark + 1 ..];
+    const raw_query = target[qmark + 1 ..];
+    const query = if (std.mem.indexOfScalar(u8, raw_query, '#')) |hash| raw_query[0..hash] else raw_query;
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |pair| {
-        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        if (std.ascii.eqlIgnoreCase(pair[0..eq], "token")) return true;
+        const key = if (std.mem.indexOfScalar(u8, pair, '=')) |eq| pair[0..eq] else pair;
+        if (std.ascii.eqlIgnoreCase(key, "token") or std.ascii.eqlIgnoreCase(key, "access_token")) return true;
     }
     return false;
 }
@@ -298,8 +299,14 @@ pub const StreamableHttpServer = struct {
         // on Linux, macOS, and Windows without closing a descriptor out from under it.
         if (self.bound_port != 0) {
             const wake_addr: std.Io.net.IpAddress = switch (self.config.listen_address) {
-                .ip4 => .{ .ip4 = .loopback(self.bound_port) },
-                .ip6 => .{ .ip6 = .loopback(self.bound_port) },
+                .ip4 => |v4| if (std.mem.eql(u8, &v4.bytes, &.{ 0, 0, 0, 0 }))
+                    .{ .ip4 = .loopback(self.bound_port) }
+                else
+                    .{ .ip4 = .{ .bytes = v4.bytes, .port = self.bound_port } },
+                .ip6 => |v6| if (std.mem.allEqual(u8, &v6.bytes, 0))
+                    .{ .ip6 = .loopback(self.bound_port) }
+                else
+                    .{ .ip6 = .{ .bytes = v6.bytes, .port = self.bound_port, .interface = v6.interface } },
             };
             if (wake_addr.connect(self.io, .{ .mode = .stream })) |wake_stream| {
                 wake_stream.close(self.io);
@@ -574,11 +581,11 @@ pub const StreamableHttpServer = struct {
         const principal: []const u8 = if (self.config.auth_callback) |cb| switch (cb.verify_fn(cb.userdata, hdrs.authorization)) {
             .ok => |p| p,
             .unauthorized => |msg| {
-                const body = try std.fmt.allocPrint(arena, "{{\"error\":\"{s}\"}}", .{msg});
+                const body = try jsonrpc.stringifyAlloc(arena, .{ .@"error" = msg });
                 return try sendSimple(request, .unauthorized, body);
             },
             .forbidden => |msg| {
-                const body = try std.fmt.allocPrint(arena, "{{\"error\":\"{s}\"}}", .{msg});
+                const body = try jsonrpc.stringifyAlloc(arena, .{ .@"error" = msg });
                 return try sendSimple(request, .forbidden, body);
             },
         } else "loopback";
@@ -693,6 +700,7 @@ pub const StreamableHttpServer = struct {
                             .extra_headers = &.{
                                 .{ .name = "content-type", .value = "text/event-stream" },
                                 .{ .name = "cache-control", .value = "no-cache" },
+                                .{ .name = "x-accel-buffering", .value = "no" },
                                 .{ .name = "mcp-session-id", .value = sid_slice },
                                 .{ .name = "mcp-protocol-version", .value = protocol.PROTOCOL_VERSION },
                             },
@@ -787,6 +795,7 @@ pub const StreamableHttpServer = struct {
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "text/event-stream" },
                     .{ .name = "cache-control", .value = "no-cache" },
+                    .{ .name = "x-accel-buffering", .value = "no" },
                     .{ .name = "mcp-session-id", .value = sid_slice },
                     .{ .name = "mcp-protocol-version", .value = protocol.PROTOCOL_VERSION },
                 },

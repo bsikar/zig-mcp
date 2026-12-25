@@ -442,3 +442,80 @@ test "Streamable HTTP security checks, CSPRNG session binding, POST SSE, GET Las
         try std.testing.expect(http_srv.reaped_connections.load(.monotonic) >= 15);
     }
 }
+
+test "streamable HTTP isLoopbackAddress covers IPv4, IPv6, IPv4-mapped IPv6, and rejects wildcards" {
+    try std.testing.expect(mcp.transport.streamable_http.isLoopbackAddress(.{ .ip4 = .loopback(0) }));
+    try std.testing.expect(mcp.transport.streamable_http.isLoopbackAddress(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = 8080 } }));
+    try std.testing.expect(!mcp.transport.streamable_http.isLoopbackAddress(.{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 8080 } }));
+    try std.testing.expect(mcp.transport.streamable_http.isLoopbackAddress(.{ .ip6 = .loopback(0) }));
+    try std.testing.expect(mcp.transport.streamable_http.isLoopbackAddress(.{
+        .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 }, .port = 0 },
+    }));
+    try std.testing.expect(!mcp.transport.streamable_http.isLoopbackAddress(.{
+        .ip6 = .{ .bytes = @splat(0), .port = 8080 },
+    }));
+}
+
+test "streamable HTTP escapes auth error JSON and rejects ?access_token= query params" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const InjectAuth = struct {
+        fn verify(_: ?*anyopaque, auth_hdr: ?[]const u8) mcp.transport.streamable_http.AuthResult {
+            if (auth_hdr == null) {
+                return .{ .unauthorized = "bad \"quote\" \\ slash\nline" };
+            }
+            return .{ .forbidden = "denied \"principal\"" };
+        }
+    };
+
+    var router = mcp.Router.init(gpa);
+    defer router.deinit();
+    var server = mcp.Server.init(gpa, io, &router, .{});
+    defer server.deinit();
+
+    var http_srv = try mcp.StreamableHttpServer.init(gpa, io, &server, .{
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .auth_callback = .{ .verify_fn = InjectAuth.verify },
+    });
+    defer http_srv.deinit();
+    try http_srv.listen();
+
+    const port = http_srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *mcp.StreamableHttpServer) void {
+            s.serve() catch {};
+        }
+    }.run, .{&http_srv});
+    defer {
+        http_srv.stop();
+        srv_thread.join();
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+            .{port},
+        );
+        defer gpa.free(req);
+        var resp = try rawHttpRequest(gpa, io, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+        var parsed = try mcp.jsonrpc.parseValueOwned(gpa, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("bad \"quote\" \\ slash\nline", parsed.value.object.get("error").?.string);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "GET /mcp?access_token=secret HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept: text/event-stream\r\n\r\n",
+            .{port},
+        );
+        defer gpa.free(req);
+        var resp = try rawHttpRequest(gpa, io, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+}

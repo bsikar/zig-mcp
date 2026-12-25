@@ -137,7 +137,8 @@ pub fn readBodyBounded(
 
     var tmp: [4096]u8 = undefined;
     while (true) {
-        const remaining_allow = (max_bytes + 1) - buf.items.len;
+        const cap_plus_one = std.math.add(usize, max_bytes, 1) catch std.math.maxInt(usize);
+        const remaining_allow = cap_plus_one - buf.items.len;
         const to_read = @min(tmp.len, remaining_allow);
         const n = reader.readSliceShort(tmp[0..to_read]) catch return error.ReadFailed;
         if (n == 0) break;
