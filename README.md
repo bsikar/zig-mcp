@@ -1,13 +1,12 @@
 # zig-mcp
 
 Pure-Zig (`0.17.0`, zero external dependencies) Model Context Protocol (`2025-11-25`) library
-used by [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator),
-[bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware), and
+used by [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator) and
 [bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader).
 
 ## How to Use
 
-Fetch and pin `v0.1.1` in `build.zig.zon` (`.fingerprint = 0x1c29ab0b7cd289da`, `.dependencies = .{}`):
+Fetch and pin `v0.1.1` in `build.zig.zon`:
 
 ```bash
 zig fetch --save https://github.com/bsikar/zig-mcp/archive/refs/tags/v0.1.1.tar.gz
