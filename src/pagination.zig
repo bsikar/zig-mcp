@@ -45,7 +45,7 @@ pub fn paginateSlice(
     const offset: usize = if (cursor_opt) |c| try decodeCursor(c) else 0;
     if (offset > all_items.len) return error.InvalidCursor;
 
-    const end = @min(offset + effective_page, all_items.len);
+    const end = @min(offset +| effective_page, all_items.len);
     const next_cursor: ?[]u8 = if (end < all_items.len)
         try encodeCursor(allocator, end)
     else
