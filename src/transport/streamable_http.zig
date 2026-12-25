@@ -141,6 +141,15 @@ fn stripQuery(target: []const u8) []const u8 {
     return target;
 }
 
+fn isStrictDecimalPort(port: []const u8) bool {
+    if (port.len == 0 or port.len > 5) return false;
+    for (port) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    _ = std.fmt.parseInt(u16, port, 10) catch return false;
+    return true;
+}
+
 fn isDefaultAllowedHost(host: []const u8) bool {
     // Strip optional port from host (handling bracketed IPv6 [::1]:port).
     var host_only = host;
@@ -150,15 +159,32 @@ fn isDefaultAllowedHost(host: []const u8) bool {
         host_only = host[0 .. end + 1];
         if (end + 1 < host.len) {
             if (host[end + 1] != ':') return false;
-            _ = std.fmt.parseInt(u16, host[end + 2 ..], 10) catch return false;
+            if (!isStrictDecimalPort(host[end + 2 ..])) return false;
         }
     } else if (std.mem.indexOfScalar(u8, host, ':')) |colon| {
         host_only = host[0..colon];
-        _ = std.fmt.parseInt(u16, host[colon + 1 ..], 10) catch return false;
+        if (!isStrictDecimalPort(host[colon + 1 ..])) return false;
     }
     return std.ascii.eqlIgnoreCase(host_only, "127.0.0.1") or
         std.ascii.eqlIgnoreCase(host_only, "localhost") or
         std.ascii.eqlIgnoreCase(host_only, "[::1]");
+}
+
+pub fn writeSseEvent(writer: anytype, id: u64, data: []const u8) !void {
+    try writer.print("id: {d}\n", .{id});
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        const b = data[i];
+        if (b == '\n' or b == '\r') {
+            try writer.print("data: {s}\n", .{data[start..i]});
+            if (b == '\r' and i + 1 < data.len and data[i + 1] == '\n') {
+                i += 1;
+            }
+            start = i + 1;
+        }
+    }
+    try writer.print("data: {s}\n\n", .{data[start..]});
 }
 
 fn isDefaultAllowedOrigin(origin: []const u8) bool {
@@ -194,7 +220,9 @@ const ExtractedHeaders = struct {
     method: std.http.Method,
     version: std.http.Version,
     host: ?[]const u8 = null,
+    duplicate_host: bool = false,
     origin: ?[]const u8 = null,
+    duplicate_origin: bool = false,
     sec_fetch_site: ?[]const u8 = null,
     authorization: ?[]const u8 = null,
     accept: ?[]const u8 = null,
@@ -214,9 +242,17 @@ fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.Requ
     var it = request.iterateHeaders();
     while (it.next()) |hdr| {
         if (std.ascii.eqlIgnoreCase(hdr.name, "host")) {
-            h.host = try arena.dupe(u8, hdr.value);
+            if (h.host != null) {
+                h.duplicate_host = true;
+            } else {
+                h.host = try arena.dupe(u8, hdr.value);
+            }
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "origin")) {
-            h.origin = try arena.dupe(u8, hdr.value);
+            if (h.origin != null) {
+                h.duplicate_origin = true;
+            } else {
+                h.origin = try arena.dupe(u8, hdr.value);
+            }
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-fetch-site")) {
             h.sec_fetch_site = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
@@ -551,7 +587,13 @@ pub const StreamableHttpServer = struct {
             return try sendSimple(request, .not_found, "{\"error\":\"not found\"}");
         }
 
-        // 3. Strict Host validation (DNS-rebinding defense).
+        // 3. Strict Host validation (DNS-rebinding defense & RFC 9112 duplicate Host rejection).
+        if (hdrs.duplicate_host) {
+            return try sendSimple(request, .bad_request, "{\"error\":\"duplicate Host header\"}");
+        }
+        if (hdrs.duplicate_origin) {
+            return try sendSimple(request, .forbidden, "{\"error\":\"duplicate Origin header\"}");
+        }
         switch (self.validateHost(hdrs.host, hdrs.version)) {
             .ok => {},
             .missing => return try sendSimple(request, .bad_request, "{\"error\":\"missing Host header\"}"),
@@ -607,7 +649,7 @@ pub const StreamableHttpServer = struct {
         fn send(ctx: *anyopaque, raw_json: []const u8) anyerror!void {
             const self: *PostSseSink = @ptrCast(@alignCast(ctx));
             const eid = try self.session.pushEvent(self.gpa, self.io, raw_json);
-            try self.bw.writer.print("id: {d}\ndata: {s}\n\n", .{ eid, raw_json });
+            try writeSseEvent(&self.bw.writer, eid, raw_json);
             try self.bw.writer.flush();
             try self.bw.flush();
         }
@@ -830,7 +872,7 @@ pub const StreamableHttpServer = struct {
             sess.mutex.unlock(self.io);
 
             for (pending.items) |ev| {
-                bw.writer.print("id: {d}\ndata: {s}\n\n", .{ ev.id, ev.data }) catch return false;
+                writeSseEvent(&bw.writer, ev.id, ev.data) catch return false;
             }
             bw.writer.flush() catch return false;
             bw.flush() catch return false;

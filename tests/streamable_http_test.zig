@@ -519,3 +519,125 @@ test "streamable HTTP escapes auth error JSON and rejects ?access_token= query p
         try std.testing.expectEqual(@as(u16, 400), resp.status);
     }
 }
+
+test "Streamable HTTP rejects duplicate Host/Origin, malformed ports, oversized bodies, and frames multiline SSE safely" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var router = mcp.Router.init(gpa);
+    defer router.deinit();
+    var server = mcp.Server.init(gpa, io, &router, .{});
+    defer server.deinit();
+
+    var http_srv = try mcp.StreamableHttpServer.init(gpa, io, &server, .{
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .max_body_bytes = 64,
+    });
+    defer http_srv.deinit();
+    try http_srv.listen();
+
+    const port = http_srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, runHttpThread, .{&http_srv});
+    defer {
+        http_srv.stop();
+        srv_thread.join();
+    }
+
+    // 1. Duplicate Host header smuggling -> 400 Bad Request.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: evil.example\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+            .{port},
+        );
+        defer gpa.free(req);
+        var resp = try rawHttpRequest(gpa, io, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+
+    // 2. Duplicate Origin header smuggling -> 403 Forbidden.
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nOrigin: http://localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+            .{port},
+        );
+        defer gpa.free(req);
+        var resp = try rawHttpRequest(gpa, io, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+
+    // 3. Malformed port tokens (+8080 / 8_080) in Host -> 421 Misdirected Request, Origin -> 403 Forbidden.
+    {
+        const req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:+8080\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        var resp = try rawHttpRequest(gpa, io, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 421), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://localhost:8_080\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+            .{port},
+        );
+        defer gpa.free(req);
+        var resp = try rawHttpRequest(gpa, io, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+
+    // 4. Oversized Content-Length body -> 413 Payload Too Large.
+    {
+        const big_body: [100]u8 = @splat('x');
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, big_body.len, big_body },
+        );
+        defer gpa.free(req);
+        var resp = try rawHttpRequest(gpa, io, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 413), resp.status);
+    }
+
+    // 5. Malformed JSON POST body -> 400 Bad Request with JSON-RPC PARSE_ERROR (-32700).
+    {
+        const bad_json = "{\"jsonrpc\":";
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, bad_json.len, bad_json },
+        );
+        defer gpa.free(req);
+        var resp = try rawHttpRequest(gpa, io, port, req);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+        var parsed = try mcp.jsonrpc.parseMessageOwned(gpa, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i32, mcp.jsonrpc.ErrorCode.PARSE_ERROR), parsed.value.response.err.?.code);
+    }
+
+    // 6. Multiline SSE framing splits CRLF, LF, and bare CR (WHATWG SSE 9.2.6).
+    {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try mcp.transport.streamable_http.writeSseEvent(&out.writer, 7, "line1\r\nevent: injected\nline3");
+        try std.testing.expectEqualStrings(
+            "id: 7\ndata: line1\ndata: event: injected\ndata: line3\n\n",
+            out.written(),
+        );
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try mcp.transport.streamable_http.writeSseEvent(&out.writer, 8, "a\r\revent: injected\rdata: b");
+        try std.testing.expectEqualStrings(
+            "id: 8\ndata: a\ndata: \ndata: event: injected\ndata: data: b\n\n",
+            out.written(),
+        );
+    }
+}

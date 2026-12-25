@@ -184,3 +184,62 @@ test "fuzz: parseMessageOwned handles arbitrary bytes without crash or leak" {
     }.one;
     try std.testing.fuzz({}, one, .{});
 }
+
+test "JSON-RPC 2.0 rejects request with result/error and responses with missing or invalid null id" {
+    const gpa = std.testing.allocator;
+    const invalid_msgs = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"error\":{\"code\":-1,\"message\":\"x\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"no id\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":[],\"method\":\"ping\"}",
+    };
+    for (invalid_msgs) |msg| {
+        try std.testing.expectError(error.InvalidJsonRpc, mcp.jsonrpc.parseMessageOwned(gpa, msg, .{}));
+    }
+
+    // Error response with explicit `"id": null` remains valid per JSON-RPC 2.0 Section 5.
+    var err_ok = try mcp.jsonrpc.parseMessageOwned(
+        gpa,
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}",
+        .{},
+    );
+    defer err_ok.deinit();
+    try std.testing.expect(err_ok.value == .response);
+    try std.testing.expect(err_ok.value.response.id == null);
+    try std.testing.expectEqual(@as(i32, -32700), err_ok.value.response.err.?.code);
+}
+
+test "JSON unicode escape edge cases: valid surrogates pass, malformed escapes fail cleanly" {
+    const gpa = std.testing.allocator;
+
+    var ok = try mcp.jsonrpc.parseValueOwned(gpa, "\"\\u0041\\uD83D\\uDE00\"", .{});
+    defer ok.deinit();
+    try std.testing.expectEqualStrings("A\xF0\x9F\x98\x80", ok.value.string);
+
+    const bad_unicode = [_][]const u8{
+        "\"\\uD800\"",
+        "\"\\uDC00\"",
+        "\"\\uD800\\u0041\"",
+        "\"\\u12\"",
+        "\"\\uZZZZ\"",
+    };
+    for (bad_unicode) |bad| {
+        try std.testing.expectError(error.InvalidJson, mcp.jsonrpc.parseValueOwned(gpa, bad, .{}));
+    }
+}
+
+test "paginateSlice handles maxInt(usize) page_size without integer overflow" {
+    const gpa = std.testing.allocator;
+    const items = [_]u8{ 10, 20, 30, 40 };
+    const cur1 = try mcp.pagination.encodeCursor(gpa, 1);
+    defer gpa.free(cur1);
+
+    const page = try mcp.pagination.paginateSlice(u8, gpa, &items, cur1, std.math.maxInt(usize));
+    try std.testing.expect(page.next_cursor == null);
+    try std.testing.expectEqualSlices(u8, &.{ 20, 30, 40 }, page.items);
+}

@@ -332,6 +332,7 @@ pub fn parseMessageFromValue(val: std.json.Value) ParseError!Message {
 
     if (obj.get("method")) |method_val| {
         if (method_val != .string or method_val.string.len == 0) return error.InvalidJsonRpc;
+        if (obj.contains("result") or obj.contains("error")) return error.InvalidJsonRpc;
         const params = obj.get("params");
         if (params) |p| {
             if (p != .object and p != .array and p != .null) return error.InvalidJsonRpc;
@@ -354,10 +355,11 @@ pub fn parseMessageFromValue(val: std.json.Value) ParseError!Message {
     const has_error = obj.contains("error");
     if (has_result == has_error) return error.InvalidJsonRpc;
 
-    const id: ?Id = if (obj.get("id")) |id_val| switch (id_val) {
-        .null => null,
+    const id_val = obj.get("id") orelse return error.InvalidJsonRpc;
+    const id: ?Id = switch (id_val) {
+        .null => if (has_result) return error.InvalidJsonRpc else null,
         else => Id.fromJsonValue(id_val) orelse return error.InvalidJsonRpc,
-    } else null;
+    };
 
     if (has_error) {
         const err_val = obj.get("error").?;
