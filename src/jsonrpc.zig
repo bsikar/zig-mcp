@@ -142,7 +142,7 @@ pub fn readBodyBounded(
         const to_read = @min(tmp.len, remaining_allow);
         const n = reader.readSliceShort(tmp[0..to_read]) catch return error.ReadFailed;
         if (n == 0) break;
-        if (buf.items.len + n > max_bytes) return error.PayloadTooLarge;
+        if (n > max_bytes - buf.items.len) return error.PayloadTooLarge;
         try buf.appendSlice(allocator, tmp[0..n]);
     }
     return try buf.toOwnedSlice(allocator);
@@ -362,7 +362,7 @@ pub fn parseMessageFromValue(val: std.json.Value) ParseError!Message {
     };
 
     if (has_error) {
-        const err_val = obj.get("error").?;
+        const err_val = obj.get("error") orelse return error.InvalidJsonRpc;
         if (err_val != .object) return error.InvalidJsonRpc;
         const code_val = err_val.object.get("code") orelse return error.InvalidJsonRpc;
         const msg_val = err_val.object.get("message") orelse return error.InvalidJsonRpc;
@@ -534,15 +534,39 @@ fn fieldAllowsHexInt(comptime Parent: type, comptime field_name: []const u8) boo
     };
 }
 
+fn isStrictAsciiHex(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+fn isStrictDecimalInt(s: []const u8, signed: bool) bool {
+    if (s.len == 0) return false;
+    const digits = if (signed and s[0] == '-') s[1..] else s;
+    if (digits.len == 0) return false;
+    for (digits) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
 fn decodeInt(comptime T: type, val: std.json.Value, comptime allow_hex_string: bool) DecodeError!T {
+    const is_signed = @typeInfo(T).int.signedness == .signed;
     switch (val) {
         .integer => |i| return std.math.cast(T, i) orelse return error.InvalidParams,
-        .number_string => |s| return std.fmt.parseInt(T, s, 10) catch return error.InvalidParams,
+        .number_string => |s| {
+            if (!isStrictDecimalInt(s, is_signed)) return error.InvalidParams;
+            return std.fmt.parseInt(T, s, 10) catch return error.InvalidParams;
+        },
         .string => |s| {
             if (!allow_hex_string) return error.InvalidParams;
             if (std.mem.startsWith(u8, s, "0x") or std.mem.startsWith(u8, s, "0X")) {
+                if (!isStrictAsciiHex(s[2..])) return error.InvalidParams;
                 return std.fmt.parseInt(T, s[2..], 16) catch return error.InvalidParams;
             }
+            if (!isStrictDecimalInt(s, is_signed)) return error.InvalidParams;
             return std.fmt.parseInt(T, s, 10) catch return error.InvalidParams;
         },
         else => return error.InvalidParams,
@@ -573,11 +597,15 @@ fn decodeValueWithHint(
             else => error.InvalidParams,
         },
         .int => return try decodeInt(T, val, allow_hex_string),
-        .float => return switch (val) {
-            .float => |f| @floatCast(f),
-            .integer => |i| @floatFromInt(i),
-            .number_string => |s| std.fmt.parseFloat(T, s) catch return error.InvalidParams,
-            else => error.InvalidParams,
+        .float => {
+            const out: T = switch (val) {
+                .float => |f| @floatCast(f),
+                .integer => |i| @floatFromInt(i),
+                .number_string => |s| std.fmt.parseFloat(T, s) catch return error.InvalidParams,
+                else => return error.InvalidParams,
+            };
+            if (!std.math.isFinite(out)) return error.InvalidParams;
+            return out;
         },
         .optional => |opt| {
             if (val == .null) return null;
@@ -595,8 +623,16 @@ fn decodeValueWithHint(
             if (ptr.size == .slice) {
                 if (val != .array) return error.InvalidParams;
                 const slice = try allocator.alloc(ptr.child, val.array.items.len);
+                var initialized: usize = 0;
+                errdefer {
+                    if (comptime ptr.child == []const u8 or ptr.child == []u8) {
+                        for (slice[0..initialized]) |s| allocator.free(s);
+                    }
+                    allocator.free(slice);
+                }
                 for (val.array.items, 0..) |item, i| {
                     slice[i] = try decodeValueWithHint(ptr.child, allocator, item, false);
+                    initialized = i + 1;
                 }
                 return slice;
             }
@@ -642,7 +678,7 @@ fn decodeValueWithHint(
                 .object => |obj| {
                     if (obj.count() != 1) return error.InvalidParams;
                     var it = obj.iterator();
-                    const entry = it.next().?;
+                    const entry = it.next() orelse return error.InvalidParams;
                     inline for (un.field_names, un.field_types) |fname, ftype| {
                         if (std.mem.eql(u8, entry.key_ptr.*, fname)) {
                             const payload = try decodeValueWithHint(ftype, allocator, entry.value_ptr.*, false);

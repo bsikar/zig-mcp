@@ -446,7 +446,8 @@ pub fn matchUriTemplate(
     uri: []const u8,
 ) std.mem.Allocator.Error!?[]UriTemplateParam {
     var params: std.ArrayList(UriTemplateParam) = .empty;
-    errdefer params.deinit(allocator);
+    var matched = false;
+    defer if (!matched) params.deinit(allocator);
 
     var ti: usize = 0;
     var ui: usize = 0;
@@ -490,7 +491,9 @@ pub fn matchUriTemplate(
     }
 
     if (ui != uri.len) return null;
-    return try params.toOwnedSlice(allocator);
+    const owned = try params.toOwnedSlice(allocator);
+    matched = true;
+    return owned;
 }
 
 /// Looks up a captured template parameter by name.

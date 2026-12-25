@@ -213,15 +213,24 @@ pub const StdioTransport = struct {
                 },
                 .line => |raw_line| {
                     if (shouldRunAsync(raw_line) and workers.items.len < self.max_concurrent_tool_calls) {
-                        const done = try self.gpa.create(std.atomic.Value(bool));
-                        done.* = std.atomic.Value(bool).init(false);
-                        const thread = std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
-                            .transport = self,
-                            .server = server,
-                            .raw_line = raw_line,
-                            .done = done,
-                        }}) catch {
-                            self.gpa.destroy(done);
+                        var spawned = false;
+                        if (workers.ensureUnusedCapacity(self.gpa, 1)) |_| {
+                            if (self.gpa.create(std.atomic.Value(bool))) |done| {
+                                done.* = std.atomic.Value(bool).init(false);
+                                if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
+                                    .transport = self,
+                                    .server = server,
+                                    .raw_line = raw_line,
+                                    .done = done,
+                                }})) |thread| {
+                                    workers.appendAssumeCapacity(.{ .thread = thread, .done = done });
+                                    spawned = true;
+                                } else |_| {
+                                    self.gpa.destroy(done);
+                                }
+                            } else |_| {}
+                        } else |_| {}
+                        if (!spawned) {
                             defer self.gpa.free(raw_line);
                             if (try server.handleMessage(raw_line, .{
                                 .principal = self.principal,
@@ -230,9 +239,7 @@ pub const StdioTransport = struct {
                                 defer self.gpa.free(resp);
                                 self.writeFrame(resp) catch break;
                             }
-                            continue;
-                        };
-                        try workers.append(self.gpa, .{ .thread = thread, .done = done });
+                        }
                     } else {
                         defer self.gpa.free(raw_line);
                         if (try server.handleMessage(raw_line, .{
@@ -325,22 +332,22 @@ test "stdio LineAccumulator handles exact max_line_bytes on LF, Windows CRLF, an
     var acc = LineAccumulator.init(gpa, 8);
     defer acc.deinit();
 
-    const f_lf = (try acc.finishLine("12345678")).?;
+    const f_lf = (try acc.finishLine("12345678")) orelse return error.TestUnexpectedResult;
     defer gpa.free(f_lf.line);
     try std.testing.expectEqualStrings("12345678", f_lf.line);
 
-    const f_crlf = (try acc.finishLine("abcdefgh\r")).?;
+    const f_crlf = (try acc.finishLine("abcdefgh\r")) orelse return error.TestUnexpectedResult;
     defer gpa.free(f_crlf.line);
     try std.testing.expectEqualStrings("abcdefgh", f_crlf.line);
 
     try acc.pushChunk("ABCDEFGH\r");
-    const f_split = (try acc.finishLine("")).?;
+    const f_split = (try acc.finishLine("")) orelse return error.TestUnexpectedResult;
     defer gpa.free(f_split.line);
     try std.testing.expectEqualStrings("ABCDEFGH", f_split.line);
 
-    const f_over = (try acc.finishLine("123456789")).?;
+    const f_over = (try acc.finishLine("123456789")) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(IncomingFrame.too_long, f_over);
 
-    const f_over_crlf = (try acc.finishLine("123456789\r")).?;
+    const f_over_crlf = (try acc.finishLine("123456789\r")) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(IncomingFrame.too_long, f_over_crlf);
 }

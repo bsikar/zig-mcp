@@ -280,9 +280,10 @@ fn generateSchemaInner(comptime T: type, comptime depth: usize, comptime include
                     const is_optional = @typeInfo(ftype) == .optional;
 
                     if (has_default and isComptimeDefaultSerializable(ftype)) {
-                        const def_val = fattr.defaultValue(ftype).?;
-                        if (!is_optional or def_val != null) {
-                            f_extra = f_extra ++ ",\"default\":" ++ comptimeFormatValue(def_val);
+                        if (fattr.defaultValue(ftype)) |def_val| {
+                            if (!is_optional or def_val != null) {
+                                f_extra = f_extra ++ ",\"default\":" ++ comptimeFormatValue(def_val);
+                            }
                         }
                     }
 
