@@ -172,15 +172,19 @@ fn isDefaultAllowedHost(host: []const u8) bool {
 
 pub fn writeSseEvent(writer: anytype, id: u64, data: []const u8) !void {
     try writer.print("id: {d}\n", .{id});
-    var it = std.mem.splitScalar(u8, data, '\n');
-    while (it.next()) |raw_line| {
-        const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
-            raw_line[0 .. raw_line.len - 1]
-        else
-            raw_line;
-        try writer.print("data: {s}\n", .{line});
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        const b = data[i];
+        if (b == '\n' or b == '\r') {
+            try writer.print("data: {s}\n", .{data[start..i]});
+            if (b == '\r' and i + 1 < data.len and data[i + 1] == '\n') {
+                i += 1;
+            }
+            start = i + 1;
+        }
     }
-    try writer.writeByte('\n');
+    try writer.print("data: {s}\n\n", .{data[start..]});
 }
 
 fn isDefaultAllowedOrigin(origin: []const u8) bool {

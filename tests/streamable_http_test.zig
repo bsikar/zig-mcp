@@ -621,13 +621,22 @@ test "Streamable HTTP rejects duplicate Host/Origin, malformed ports, oversized 
         try std.testing.expectEqual(@as(i32, mcp.jsonrpc.ErrorCode.PARSE_ERROR), parsed.value.response.err.?.code);
     }
 
-    // 6. Multiline SSE framing prevents newline/event injection.
+    // 6. Multiline SSE framing splits CRLF, LF, and bare CR (WHATWG SSE 9.2.6).
     {
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
         try mcp.transport.streamable_http.writeSseEvent(&out.writer, 7, "line1\r\nevent: injected\nline3");
         try std.testing.expectEqualStrings(
             "id: 7\ndata: line1\ndata: event: injected\ndata: line3\n\n",
+            out.written(),
+        );
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try mcp.transport.streamable_http.writeSseEvent(&out.writer, 8, "a\r\revent: injected\rdata: b");
+        try std.testing.expectEqualStrings(
+            "id: 8\ndata: a\ndata: \ndata: event: injected\ndata: data: b\n\n",
             out.written(),
         );
     }
