@@ -32,6 +32,10 @@ pub const StreamableHttpConfig = struct {
     auth_callback: ?AuthCallback = null,
     /// Bounded ring buffer capacity per session for `Last-Event-ID` SSE resumption.
     sse_ring_capacity: usize = 256,
+    /// Maximum concurrent active HTTP sessions (prevents unbounded session-creation DoS).
+    max_sessions: usize = 256,
+    /// Maximum concurrent TCP connection handler threads.
+    max_connections: usize = 128,
     /// If true, forces SSE streaming on POST requests when client sends `Accept: text/event-stream`.
     prefer_sse_when_accepted: bool = false,
 };
@@ -90,16 +94,20 @@ pub const Session = struct {
     }
 
     pub fn pushEvent(self: *Session, gpa: std.mem.Allocator, io: std.Io, raw_json: []const u8) std.mem.Allocator.Error!u64 {
-        const copy = try gpa.dupe(u8, raw_json);
-        errdefer gpa.free(copy);
-
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
         const eid = self.next_event_id;
-        self.next_event_id += 1;
+        self.next_event_id +|= 1;
 
-        if (self.ring_capacity > 0 and self.events.items.len >= self.ring_capacity) {
+        if (self.ring_capacity == 0) {
+            self.cond.broadcast(io);
+            return eid;
+        }
+        const copy = try gpa.dupe(u8, raw_json);
+        errdefer gpa.free(copy);
+
+        if (self.events.items.len >= self.ring_capacity) {
             const oldest = self.events.orderedRemove(0);
             gpa.free(oldest.data);
         }
@@ -122,21 +130,43 @@ fn generateSessionId(io: std.Io) ![64]u8 {
     return std.fmt.bytesToHex(entropy, .lower);
 }
 
+fn decodePercentKey(raw: []const u8, out: *[32]u8) ?[]const u8 {
+    var wi: usize = 0;
+    var ri: usize = 0;
+    while (ri < raw.len) {
+        if (wi >= out.len) return null;
+        if (raw[ri] == '%' and ri + 2 < raw.len) {
+            const hi = std.fmt.charToDigit(raw[ri + 1], 16) catch return null;
+            const lo = std.fmt.charToDigit(raw[ri + 2], 16) catch return null;
+            out[wi] = (hi << 4) | lo;
+            wi += 1;
+            ri += 3;
+        } else {
+            out[wi] = raw[ri];
+            wi += 1;
+            ri += 1;
+        }
+    }
+    return out[0..wi];
+}
+
 fn hasQueryTokenParam(target: []const u8) bool {
     const qmark = std.mem.indexOfScalar(u8, target, '?') orelse return false;
     const raw_query = target[qmark + 1 ..];
     const query = if (std.mem.indexOfScalar(u8, raw_query, '#')) |hash| raw_query[0..hash] else raw_query;
     var it = std.mem.splitScalar(u8, query, '&');
+    var decoded_buf: [32]u8 = undefined;
     while (it.next()) |pair| {
-        const key = if (std.mem.indexOfScalar(u8, pair, '=')) |eq| pair[0..eq] else pair;
+        const key_raw = if (std.mem.indexOfScalar(u8, pair, '=')) |eq| pair[0..eq] else pair;
+        const key = decodePercentKey(key_raw, &decoded_buf) orelse key_raw;
         if (std.ascii.eqlIgnoreCase(key, "token") or std.ascii.eqlIgnoreCase(key, "access_token")) return true;
     }
     return false;
 }
 
 fn stripQuery(target: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, target, '?')) |qmark| {
-        return target[0..qmark];
+    if (std.mem.indexOfAny(u8, target, "?#")) |idx| {
+        return target[0..idx];
     }
     return target;
 }
@@ -146,8 +176,13 @@ fn isStrictDecimalPort(port: []const u8) bool {
     for (port) |c| {
         if (!std.ascii.isDigit(c)) return false;
     }
-    _ = std.fmt.parseInt(u16, port, 10) catch return false;
-    return true;
+    const parsed = std.fmt.parseInt(u16, port, 10) catch return false;
+    return parsed > 0;
+}
+
+fn isJsonContentType(ct: []const u8) bool {
+    const media = if (std.mem.indexOfScalar(u8, ct, ';')) |semi| ct[0..semi] else ct;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, media, " \t"), "application/json");
 }
 
 fn isDefaultAllowedHost(host: []const u8) bool {
@@ -223,13 +258,17 @@ const ExtractedHeaders = struct {
     duplicate_host: bool = false,
     origin: ?[]const u8 = null,
     duplicate_origin: bool = false,
-    sec_fetch_site: ?[]const u8 = null,
+    cross_site_fetch: bool = false,
     authorization: ?[]const u8 = null,
+    duplicate_authorization: bool = false,
     accept: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
+    duplicate_session_id: bool = false,
     protocol_version: ?[]const u8 = null,
+    duplicate_protocol_version: bool = false,
     last_event_id: ?[]const u8 = null,
+    duplicate_last_event_id: bool = false,
 };
 
 fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.Request) std.mem.Allocator.Error!ExtractedHeaders {
@@ -242,29 +281,23 @@ fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.Requ
     var it = request.iterateHeaders();
     while (it.next()) |hdr| {
         if (std.ascii.eqlIgnoreCase(hdr.name, "host")) {
-            if (h.host != null) {
-                h.duplicate_host = true;
-            } else {
-                h.host = try arena.dupe(u8, hdr.value);
-            }
+            if (h.host != null) h.duplicate_host = true else h.host = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "origin")) {
-            if (h.origin != null) {
-                h.duplicate_origin = true;
-            } else {
-                h.origin = try arena.dupe(u8, hdr.value);
-            }
+            if (h.origin != null) h.duplicate_origin = true else h.origin = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-fetch-site")) {
-            h.sec_fetch_site = try arena.dupe(u8, hdr.value);
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, hdr.value, " \t"), "cross-site")) {
+                h.cross_site_fetch = true;
+            }
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
-            h.authorization = try arena.dupe(u8, hdr.value);
+            if (h.authorization != null) h.duplicate_authorization = true else h.authorization = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "accept")) {
             h.accept = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "mcp-session-id")) {
-            h.session_id = try arena.dupe(u8, hdr.value);
+            if (h.session_id != null) h.duplicate_session_id = true else h.session_id = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "mcp-protocol-version")) {
-            h.protocol_version = try arena.dupe(u8, hdr.value);
+            if (h.protocol_version != null) h.duplicate_protocol_version = true else h.protocol_version = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "last-event-id")) {
-            h.last_event_id = try arena.dupe(u8, hdr.value);
+            if (h.last_event_id != null) h.duplicate_last_event_id = true else h.last_event_id = try arena.dupe(u8, hdr.value);
         }
     }
     return h;
@@ -424,6 +457,10 @@ pub const StreamableHttpServer = struct {
                 stream.close(self.io);
                 break;
             }
+            if (self.config.max_connections > 0 and conns.items.len >= self.config.max_connections) {
+                stream.close(self.io);
+                continue;
+            }
             const done = self.gpa.create(std.atomic.Value(bool)) catch {
                 stream.close(self.io);
                 continue;
@@ -516,12 +553,15 @@ pub const StreamableHttpServer = struct {
         s.* = .{
             .id = sid,
             .principal = owned_principal,
-            .ref_count = std.atomic.Value(u32).init(2), // 1 for sessions list + 1 for caller
+            .ref_count = std.atomic.Value(u32).init(2),
             .ring_capacity = self.config.sse_ring_capacity,
         };
 
         self.sessions_mutex.lockUncancelable(self.io);
         defer self.sessions_mutex.unlock(self.io);
+        if (self.config.max_sessions > 0 and self.sessions.items.len >= self.config.max_sessions) {
+            return error.MaxSessionsReached;
+        }
         try self.sessions.append(self.gpa, s);
         return s;
     }
@@ -605,11 +645,15 @@ pub const StreamableHttpServer = struct {
             return try sendSimple(request, .forbidden, "{\"error\":\"invalid Origin header\"}");
         }
 
-        // 5. Reject cross-site browser requests.
-        if (hdrs.sec_fetch_site) |sfs| {
-            if (std.ascii.eqlIgnoreCase(sfs, "cross-site")) {
-                return try sendSimple(request, .forbidden, "{\"error\":\"cross-site request rejected\"}");
-            }
+        if (hdrs.duplicate_authorization or hdrs.duplicate_session_id or
+            hdrs.duplicate_protocol_version or hdrs.duplicate_last_event_id)
+        {
+            return try sendSimple(request, .bad_request, "{\"error\":\"duplicate security or session header\"}");
+        }
+
+        // 5. Reject cross-site browser requests (any Sec-Fetch-Site: cross-site header).
+        if (hdrs.cross_site_fetch) {
+            return try sendSimple(request, .forbidden, "{\"error\":\"cross-site request rejected\"}");
         }
 
         // 6. MCP-Protocol-Version header check if present.
@@ -663,7 +707,7 @@ pub const StreamableHttpServer = struct {
         principal: []const u8,
     ) !bool {
         if (hdrs.content_type) |ct| {
-            if (!containsIgnoreCase(ct, "application/json")) {
+            if (!isJsonContentType(ct)) {
                 return try sendSimple(request, .unsupported_media_type, "{\"error\":\"expected application/json\"}");
             }
         }
@@ -695,7 +739,10 @@ pub const StreamableHttpServer = struct {
 
         var session: *Session = undefined;
         if (is_initialize) {
-            session = try self.createSession(principal);
+            session = self.createSession(principal) catch |err| switch (err) {
+                error.MaxSessionsReached => return try sendSimple(request, .service_unavailable, "{\"error\":\"maximum sessions reached\"}"),
+                else => return err,
+            };
         } else {
             const sid_hdr = hdrs.session_id orelse {
                 return try sendSimple(request, .bad_request, "{\"error\":\"missing Mcp-Session-Id header\"}");
@@ -765,7 +812,8 @@ pub const StreamableHttpServer = struct {
                     if (maybe_resp) |resp| {
                         defer self.gpa.free(resp);
                         const eid = try session.pushEvent(self.gpa, self.io, resp);
-                        try bw.writer.print("id: {d}\ndata: {s}\n\n", .{ eid, resp });
+                        try writeSseEvent(&bw.writer, eid, resp);
+                        try bw.writer.flush();
                     }
                     try bw.end();
                     return false;
@@ -825,7 +873,18 @@ pub const StreamableHttpServer = struct {
 
         var last_seen: u64 = 0;
         if (hdrs.last_event_id) |lei| {
-            last_seen = std.fmt.parseInt(u64, std.mem.trim(u8, lei, " \t"), 10) catch 0;
+            const trimmed = std.mem.trim(u8, lei, " \t");
+            if (trimmed.len == 0) {
+                return try sendSimple(request, .bad_request, "{\"error\":\"invalid Last-Event-ID header\"}");
+            }
+            for (trimmed) |c| {
+                if (!std.ascii.isDigit(c)) {
+                    return try sendSimple(request, .bad_request, "{\"error\":\"invalid Last-Event-ID header\"}");
+                }
+            }
+            last_seen = std.fmt.parseInt(u64, trimmed, 10) catch {
+                return try sendSimple(request, .bad_request, "{\"error\":\"invalid Last-Event-ID header\"}");
+            };
         }
 
         const sid_slice: []const u8 = &sess.id;

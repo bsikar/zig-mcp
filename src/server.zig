@@ -15,6 +15,8 @@ pub const ServerConfig = struct {
     parse_limits: jsonrpc.ParseLimits = .{},
     /// If true, non-lifecycle methods require `initialize` to have completed first.
     require_initialized: bool = true,
+    /// Upper bound on active resource subscriptions to prevent memory exhaustion.
+    max_subscriptions: usize = 1024,
 };
 
 pub const LifecycleState = enum(u8) {
@@ -63,12 +65,35 @@ pub const Server = struct {
         self.subscriptions.deinit(self.gpa);
     }
 
+    fn lifecycleFromByte(raw: u8) LifecycleState {
+        return switch (raw) {
+            @backingInt(LifecycleState.uninitialized) => .uninitialized,
+            @backingInt(LifecycleState.initializing) => .initializing,
+            @backingInt(LifecycleState.ready) => .ready,
+            else => .closed,
+        };
+    }
+
+    fn logLevelFromByte(raw: u8) protocol.LogLevel {
+        return switch (raw) {
+            @backingInt(protocol.LogLevel.debug) => .debug,
+            @backingInt(protocol.LogLevel.info) => .info,
+            @backingInt(protocol.LogLevel.notice) => .notice,
+            @backingInt(protocol.LogLevel.warning) => .warning,
+            @backingInt(protocol.LogLevel.@"error") => .@"error",
+            @backingInt(protocol.LogLevel.critical) => .critical,
+            @backingInt(protocol.LogLevel.alert) => .alert,
+            @backingInt(protocol.LogLevel.emergency) => .emergency,
+            else => .info,
+        };
+    }
+
     pub fn getLifecycle(self: *const Server) LifecycleState {
-        return @fromBackingInt(@intCast(self.lifecycle.load(.acquire)));
+        return lifecycleFromByte(self.lifecycle.load(.acquire));
     }
 
     pub fn getMinLogLevel(self: *const Server) protocol.LogLevel {
-        return @fromBackingInt(@intCast(self.min_log_level.load(.acquire)));
+        return logLevelFromByte(self.min_log_level.load(.acquire));
     }
 
     pub fn isSubscribed(self: *Server, uri: []const u8) bool {
@@ -112,23 +137,17 @@ pub const Server = struct {
         const arena = req_arena.allocator();
 
         const msg = jsonrpc.parseMessageBounded(arena, raw_input, self.config.parse_limits) catch |err| {
-            const code: i32 = switch (err) {
-                error.PayloadTooLarge => jsonrpc.ErrorCode.PAYLOAD_TOO_LARGE,
-                error.MaxDepthExceeded, error.MaxKeysExceeded, error.MaxArrayItemsExceeded => jsonrpc.ErrorCode.INVALID_REQUEST,
-                error.InvalidJson => jsonrpc.ErrorCode.PARSE_ERROR,
-                error.InvalidJsonRpc => jsonrpc.ErrorCode.INVALID_REQUEST,
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const mapped: struct { code: i32, text: []const u8 } = switch (err) {
+                error.PayloadTooLarge => .{ .code = jsonrpc.ErrorCode.PAYLOAD_TOO_LARGE, .text = "Payload exceeds maximum allowed size" },
+                error.MaxDepthExceeded => .{ .code = jsonrpc.ErrorCode.INVALID_REQUEST, .text = "JSON nesting depth limit exceeded" },
+                error.MaxKeysExceeded => .{ .code = jsonrpc.ErrorCode.INVALID_REQUEST, .text = "JSON object key limit exceeded" },
+                error.MaxArrayItemsExceeded => .{ .code = jsonrpc.ErrorCode.INVALID_REQUEST, .text = "JSON array item limit exceeded" },
+                error.InvalidJson => .{ .code = jsonrpc.ErrorCode.PARSE_ERROR, .text = "Parse error: invalid JSON" },
+                error.InvalidJsonRpc => .{ .code = jsonrpc.ErrorCode.INVALID_REQUEST, .text = "Invalid JSON-RPC 2.0 request" },
                 error.OutOfMemory => return error.OutOfMemory,
             };
-            const text: []const u8 = switch (err) {
-                error.PayloadTooLarge => "Payload exceeds maximum allowed size",
-                error.MaxDepthExceeded => "JSON nesting depth limit exceeded",
-                error.MaxKeysExceeded => "JSON object key limit exceeded",
-                error.MaxArrayItemsExceeded => "JSON array item limit exceeded",
-                error.InvalidJson => "Parse error: invalid JSON",
-                error.InvalidJsonRpc => "Invalid JSON-RPC 2.0 request",
-                error.OutOfMemory => unreachable,
-            };
-            return try jsonrpc.formatErrorResponseAlloc(self.gpa, null, code, text, null);
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, null, mapped.code, mapped.text, null);
         };
 
         switch (msg) {
@@ -146,7 +165,7 @@ pub const Server = struct {
     fn handleNotification(self: *Server, notif: jsonrpc.Notification, opts: DispatchOptions) void {
         if (std.mem.eql(u8, notif.method, "notifications/initialized")) {
             const state_ptr = opts.lifecycle_override orelse &self.lifecycle;
-            if (@as(LifecycleState, @fromBackingInt(@intCast(state_ptr.load(.acquire)))) == .initializing) {
+            if (lifecycleFromByte(state_ptr.load(.acquire)) == .initializing) {
                 state_ptr.store(@backingInt(LifecycleState.ready), .release);
             }
             return;
@@ -173,6 +192,17 @@ pub const Server = struct {
     ) std.mem.Allocator.Error![]u8 {
         const state_ptr = opts.lifecycle_override orelse &self.lifecycle;
 
+        const current_state = lifecycleFromByte(state_ptr.load(.acquire));
+        if (current_state == .closed) {
+            return try jsonrpc.formatErrorResponseAlloc(
+                self.gpa,
+                req.id,
+                jsonrpc.ErrorCode.INVALID_REQUEST,
+                "Server session is closed",
+                null,
+            );
+        }
+
         if (std.mem.eql(u8, req.method, "ping")) {
             return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, protocol.EmptyObject{});
         }
@@ -181,7 +211,6 @@ pub const Server = struct {
             return try self.handleInitialize(arena, req, state_ptr);
         }
 
-        const current_state: LifecycleState = @fromBackingInt(@intCast(state_ptr.load(.acquire)));
         if (self.config.require_initialized and current_state == .uninitialized) {
             return try jsonrpc.formatErrorResponseAlloc(
                 self.gpa,
@@ -193,7 +222,7 @@ pub const Server = struct {
         }
 
         const cancel_tok = try self.cancel_registry.register(self.io, opts.session_id, req.id);
-        defer self.cancel_registry.unregister(self.io, opts.session_id, req.id);
+        defer self.cancel_registry.unregisterToken(self.io, cancel_tok);
 
         var ctx = router_mod.RequestContext{
             .gpa = self.gpa,
@@ -468,8 +497,12 @@ pub const Server = struct {
         if (self.router.findResource(uri_val.string)) |res| {
             const contents = res.handler(res.userdata, ctx, uri_val.string) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Cancelled => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null),
                 else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, @errorName(err), null),
             };
+            if (ctx.isCancelled()) {
+                return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null);
+            }
             return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, Result{ .contents = contents });
         }
 
@@ -477,8 +510,12 @@ pub const Server = struct {
             if (try protocol.matchUriTemplate(ctx.arena, tmpl.def.uriTemplate, uri_val.string)) |captured| {
                 const contents = tmpl.handler(tmpl.userdata, ctx, uri_val.string, captured) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
+                    error.Cancelled => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null),
                     else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, @errorName(err), null),
                 };
+                if (ctx.isCancelled()) {
+                    return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null);
+                }
                 return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, Result{ .contents = contents });
             }
         }
@@ -501,7 +538,18 @@ pub const Server = struct {
                 return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, protocol.EmptyObject{});
             }
         }
-        try self.subscriptions.append(self.gpa, try self.gpa.dupe(u8, uri_val.string));
+        if (self.subscriptions.items.len >= self.config.max_subscriptions) {
+            return try jsonrpc.formatErrorResponseAlloc(
+                self.gpa,
+                req.id,
+                jsonrpc.ErrorCode.INVALID_REQUEST,
+                "Maximum resource subscriptions reached",
+                null,
+            );
+        }
+        const uri_copy = try self.gpa.dupe(u8, uri_val.string);
+        errdefer self.gpa.free(uri_copy);
+        try self.subscriptions.append(self.gpa, uri_copy);
         return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, protocol.EmptyObject{});
     }
 
@@ -574,9 +622,13 @@ pub const Server = struct {
 
         const result = prompt.handler(prompt.userdata, ctx, args_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null),
             error.InvalidParams => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid prompt arguments", null),
             else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, @errorName(err), null),
         };
+        if (ctx.isCancelled()) {
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null);
+        }
 
         return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, result);
     }
@@ -620,8 +672,12 @@ pub const Server = struct {
             .value = arg_value.string,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null),
             else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, @errorName(err), null),
         };
+        if (ctx.isCancelled()) {
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null);
+        }
 
         const Result = struct {
             completion: protocol.CompletionResult,

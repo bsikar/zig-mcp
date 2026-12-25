@@ -55,37 +55,32 @@ pub const Client = struct {
     pub fn readResponseFor(self: *Client, expected_id: jsonrpc.Id) !jsonrpc.Parsed(jsonrpc.Response) {
         while (true) {
             const raw = try self.transport.recvFromServer();
-            errdefer self.gpa.free(raw);
+            var raw_owned = true;
+            defer if (raw_owned) self.gpa.free(raw);
 
-            var parsed = try jsonrpc.parseMessageOwned(self.gpa, raw, self.parse_limits);
-            switch (parsed.value) {
+            var arena = std.heap.ArenaAllocator.init(self.gpa);
+            var arena_owned = true;
+            defer if (arena_owned) arena.deinit();
+
+            const owned_raw = try arena.allocator().dupe(u8, raw);
+            const msg = try jsonrpc.parseMessageBounded(arena.allocator(), owned_raw, self.parse_limits);
+            switch (msg) {
                 .notification => {
-                    parsed.deinit();
                     try self.notifications.append(self.gpa, raw);
-                    continue;
+                    raw_owned = false;
                 },
-                .response => {
-                    // Copy raw into arena so slices in `resp` remain valid after freeing `raw`.
-                    parsed.deinit();
-                    var arena = std.heap.ArenaAllocator.init(self.gpa);
-                    errdefer arena.deinit();
-                    const owned_raw = try arena.allocator().dupe(u8, raw);
-                    self.gpa.free(raw);
-                    const msg = try jsonrpc.parseMessageBounded(arena.allocator(), owned_raw, self.parse_limits);
-                    const final_resp = msg.response;
+                .response => |final_resp| {
                     if (final_resp.id) |rid| {
                         if (rid.eql(expected_id)) {
+                            arena_owned = false;
                             return .{ .arena = arena, .value = final_resp };
                         }
                     } else {
+                        arena_owned = false;
                         return .{ .arena = arena, .value = final_resp };
                     }
-                    arena.deinit();
                 },
-                .request => {
-                    parsed.deinit();
-                    self.gpa.free(raw);
-                },
+                .request => {},
             }
         }
     }

@@ -148,17 +148,25 @@ pub const MemoryTransport = struct {
             self.reapFinishedWorkers(&workers);
 
             if (shouldRunAsync(raw_msg)) {
-                const done = try self.gpa.create(std.atomic.Value(bool));
-                done.* = std.atomic.Value(bool).init(false);
-                const thread = std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
-                    .transport = self,
-                    .server = server,
-                    .raw_msg = raw_msg,
-                    .principal = principal,
-                    .done = done,
-                }}) catch {
-                    self.gpa.destroy(done);
-                    // Fallback inline if thread spawn fails.
+                var spawned = false;
+                if (workers.ensureUnusedCapacity(self.gpa, 1)) |_| {
+                    if (self.gpa.create(std.atomic.Value(bool))) |done| {
+                        done.* = std.atomic.Value(bool).init(false);
+                        if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
+                            .transport = self,
+                            .server = server,
+                            .raw_msg = raw_msg,
+                            .principal = principal,
+                            .done = done,
+                        }})) |thread| {
+                            workers.appendAssumeCapacity(.{ .thread = thread, .done = done });
+                            spawned = true;
+                        } else |_| {
+                            self.gpa.destroy(done);
+                        }
+                    } else |_| {}
+                } else |_| {}
+                if (!spawned) {
                     defer self.gpa.free(raw_msg);
                     if (try server.handleMessage(raw_msg, .{
                         .principal = principal,
@@ -167,9 +175,7 @@ pub const MemoryTransport = struct {
                         defer self.gpa.free(resp);
                         self.sendToClient(resp) catch {};
                     }
-                    continue;
-                };
-                try workers.append(self.gpa, .{ .thread = thread, .done = done });
+                }
             } else {
                 defer self.gpa.free(raw_msg);
                 if (try server.handleMessage(raw_msg, .{

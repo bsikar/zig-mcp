@@ -294,7 +294,8 @@ pub const Router = struct {
 
         const Wrapper = struct {
             fn call(raw_ud: ?*anyopaque, ctx: *RequestContext, raw_args: ?std.json.Value) anyerror!protocol.ToolResult {
-                const ud: *UserData = @ptrCast(@alignCast(raw_ud.?));
+                const ud_ptr = raw_ud orelse return error.MissingUserdata;
+                const ud: *UserData = @ptrCast(@alignCast(ud_ptr));
                 const decoded = try jsonrpc.decodeParams(Params, ctx.arena, raw_args);
                 const ret = try handler_fn(ud, ctx, decoded);
                 const RetT = @TypeOf(ret);

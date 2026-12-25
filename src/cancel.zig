@@ -133,13 +133,14 @@ pub const CancelRegistry = struct {
     ) bool {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        var matched = false;
         for (self.entries.items) |entry| {
             if (sessionEql(entry.session_id, session_id) and entry.id.eql(id)) {
                 entry.state.cancel(io, reason);
-                return true;
+                matched = true;
             }
         }
-        return false;
+        return matched;
     }
 
     pub fn cancelSession(self: *CancelRegistry, io: std.Io, session_id: ?[]const u8, reason: ?[]const u8) void {
@@ -157,6 +158,24 @@ pub const CancelRegistry = struct {
         defer self.mutex.unlock(io);
         for (self.entries.items) |entry| {
             entry.state.cancel(io, reason);
+        }
+    }
+
+    /// Unregisters the exact entry owned by `token`, preventing duplicate concurrent
+    /// request IDs from freeing another in-flight request's `CancelState`.
+    pub fn unregisterToken(self: *CancelRegistry, io: std.Io, token: CancelToken) void {
+        const target_state = token.state orelse return;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var i: usize = 0;
+        while (i < self.entries.items.len) : (i += 1) {
+            if (self.entries.items[i].state == target_state) {
+                const entry = self.entries.swapRemove(i);
+                if (entry.session_id) |sid| self.gpa.free(sid);
+                if (entry.owned_str) |s| self.gpa.free(s);
+                self.gpa.destroy(entry.state);
+                return;
+            }
         }
     }
 

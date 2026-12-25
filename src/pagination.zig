@@ -7,7 +7,7 @@ pub const CursorError = error{
 /// Encodes a numeric offset into an opaque URL-safe base64 cursor string.
 pub fn encodeCursor(allocator: std.mem.Allocator, offset: usize) std.mem.Allocator.Error![]u8 {
     var decimal_buf: [32]u8 = undefined;
-    const raw = std.fmt.bufPrint(&decimal_buf, "o:{d}", .{offset}) catch unreachable;
+    const raw = std.fmt.bufPrint(&decimal_buf, "o:{d}", .{offset}) catch return error.OutOfMemory;
     const enc_len = std.base64.url_safe_no_pad.Encoder.calcSize(raw.len);
     const out = try allocator.alloc(u8, enc_len);
     _ = std.base64.url_safe_no_pad.Encoder.encode(out, raw);
@@ -23,7 +23,12 @@ pub fn decodeCursor(cursor: []const u8) CursorError!usize {
     std.base64.url_safe_no_pad.Decoder.decode(buf[0..dec_len], cursor) catch return error.InvalidCursor;
     const decoded = buf[0..dec_len];
     if (!std.mem.startsWith(u8, decoded, "o:")) return error.InvalidCursor;
-    return std.fmt.parseInt(usize, decoded[2..], 10) catch return error.InvalidCursor;
+    const digits = decoded[2..];
+    if (digits.len == 0) return error.InvalidCursor;
+    for (digits) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidCursor;
+    }
+    return std.fmt.parseInt(usize, digits, 10) catch return error.InvalidCursor;
 }
 
 pub fn Page(comptime T: type) type {
