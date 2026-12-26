@@ -38,6 +38,12 @@ pub const StreamableHttpConfig = struct {
     max_connections: usize = 128,
     /// If true, forces SSE streaming on POST requests when client sends `Accept: text/event-stream`.
     prefer_sse_when_accepted: bool = false,
+    /// Periodic SSE keepalive interval in milliseconds for detecting silent client disconnects (0 uses 15s).
+    sse_keepalive_ms: u64 = 15_000,
+    /// Idle session TTL in milliseconds; expired sessions are evicted automatically (0 disables TTL).
+    session_ttl_ms: u64 = 30 * 60 * 1000,
+    /// When true and `max_sessions` is full of non-expired sessions, evict the least-recently-used idle session.
+    evict_lru_on_full: bool = false,
 };
 
 pub const InitError = error{
@@ -64,17 +70,28 @@ const SseEvent = struct {
     data: []u8,
 };
 
+fn nowMs(io: std.Io) i64 {
+    return @intCast(@divFloor(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+}
+
 pub const Session = struct {
     id: [64]u8,
     principal: []u8,
+    protocol_version: []const u8 = protocol.PROTOCOL_VERSION,
     ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
     lifecycle: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(server_mod.LifecycleState.uninitialized)),
+    min_log_level: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(protocol.LogLevel.info)),
+    last_active_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     next_event_id: u64 = 1,
     events: std.ArrayList(SseEvent) = .empty,
     ring_capacity: usize,
+
+    fn touch(self: *Session, io: std.Io) void {
+        self.last_active_ms.store(nowMs(io), .release);
+    }
 
     fn retain(self: *Session) void {
         _ = self.ref_count.fetchAdd(1, .acq_rel);
@@ -291,7 +308,11 @@ fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.Requ
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
             if (h.authorization != null) h.duplicate_authorization = true else h.authorization = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "accept")) {
-            h.accept = try arena.dupe(u8, hdr.value);
+            if (h.accept) |prev| {
+                h.accept = try std.fmt.allocPrint(arena, "{s}, {s}", .{ prev, hdr.value });
+            } else {
+                h.accept = try arena.dupe(u8, hdr.value);
+            }
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "mcp-session-id")) {
             if (h.session_id != null) h.duplicate_session_id = true else h.session_id = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "mcp-protocol-version")) {
@@ -303,7 +324,7 @@ fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.Requ
     return h;
 }
 
-/// MCP `2025-06-18` Streamable HTTP transport serving `/mcp` (`POST`, `GET` SSE + `Last-Event-ID`, `DELETE`).
+/// MCP `2025-11-25` Streamable HTTP transport serving `/mcp` (`POST`, `GET` SSE + `Last-Event-ID`, `DELETE`).
 pub const StreamableHttpServer = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -389,12 +410,17 @@ pub const StreamableHttpServer = struct {
             ns.deinit(self.io);
             self.net_server = null;
         }
+        var to_release: std.ArrayList(*Session) = .empty;
         self.sessions_mutex.lockUncancelable(self.io);
-        for (self.sessions.items) |s| {
+        to_release = self.sessions;
+        self.sessions = .empty;
+        self.sessions_mutex.unlock(self.io);
+
+        for (to_release.items) |s| {
+            self.mcp_server.removeSessionSubscriptions(&s.id);
             s.release(self.gpa);
         }
-        self.sessions.deinit(self.gpa);
-        self.sessions_mutex.unlock(self.io);
+        to_release.deinit(self.gpa);
     }
 
     /// Pushes a server-initiated JSON-RPC notification to a specific session's SSE ring buffer
@@ -535,16 +561,54 @@ pub const StreamableHttpServer = struct {
         return null;
     }
 
-    fn findAndRetainSession(self: *StreamableHttpServer, sid: []const u8) ?*Session {
-        self.sessions_mutex.lockUncancelable(self.io);
-        defer self.sessions_mutex.unlock(self.io);
-        const s = self.findSessionLocked(sid) orelse return null;
-        s.retain();
-        return s;
+    fn isSessionExpired(self: *const StreamableHttpServer, s: *const Session, now_ms: i64) bool {
+        if (self.config.session_ttl_ms == 0) return false;
+        const last = s.last_active_ms.load(.acquire);
+        if (now_ms <= last) return false;
+        const age: u64 = @intCast(now_ms - last);
+        return age >= self.config.session_ttl_ms;
     }
 
-    fn createSession(self: *StreamableHttpServer, principal: []const u8) !*Session {
+    fn teardownSession(self: *StreamableHttpServer, s: *Session, reason: []const u8) void {
+        self.mcp_server.cancelSession(&s.id, reason);
+        self.mcp_server.removeSessionSubscriptions(&s.id);
+        s.close(self.io);
+        s.release(self.gpa);
+    }
+
+    fn findAndRetainSession(self: *StreamableHttpServer, sid: []const u8) ?*Session {
+        if (sid.len != 64) return null;
+        var candidate: [64]u8 = undefined;
+        @memcpy(&candidate, sid);
+        const now_ms = nowMs(self.io);
+
+        var expired: ?*Session = null;
+        defer if (expired) |old| self.teardownSession(old, "session expired");
+
+        self.sessions_mutex.lockUncancelable(self.io);
+        defer self.sessions_mutex.unlock(self.io);
+        for (self.sessions.items, 0..) |s, i| {
+            if (std.crypto.timing_safe.eql([64]u8, s.id, candidate)) {
+                if (self.isSessionExpired(s, now_ms)) {
+                    expired = self.sessions.swapRemove(i);
+                    return null;
+                }
+                s.last_active_ms.store(now_ms, .release);
+                s.retain();
+                return s;
+            }
+        }
+        return null;
+    }
+
+    fn createSession(
+        self: *StreamableHttpServer,
+        principal: []const u8,
+        protocol_version: []const u8,
+        initial_lifecycle: server_mod.LifecycleState,
+    ) !*Session {
         const sid = try generateSessionId(self.io);
+        const now_ms = nowMs(self.io);
         const s = try self.gpa.create(Session);
         errdefer self.gpa.destroy(s);
         const owned_principal = try self.gpa.dupe(u8, principal);
@@ -553,16 +617,69 @@ pub const StreamableHttpServer = struct {
         s.* = .{
             .id = sid,
             .principal = owned_principal,
+            .protocol_version = protocol_version,
             .ref_count = std.atomic.Value(u32).init(2),
+            .lifecycle = std.atomic.Value(u8).init(@backingInt(initial_lifecycle)),
+            .last_active_ms = std.atomic.Value(i64).init(now_ms),
             .ring_capacity = self.config.sse_ring_capacity,
         };
 
-        self.sessions_mutex.lockUncancelable(self.io);
-        defer self.sessions_mutex.unlock(self.io);
-        if (self.config.max_sessions > 0 and self.sessions.items.len >= self.config.max_sessions) {
-            return error.MaxSessionsReached;
+        var evicted: std.ArrayList(*Session) = .empty;
+        defer {
+            for (evicted.items) |old| self.teardownSession(old, "session evicted");
+            evicted.deinit(self.gpa);
         }
-        try self.sessions.append(self.gpa, s);
+
+        {
+            self.sessions_mutex.lockUncancelable(self.io);
+            defer self.sessions_mutex.unlock(self.io);
+
+            // Reclaim any TTL-expired sessions before checking capacity.
+            if (self.config.session_ttl_ms > 0) {
+                var i: usize = 0;
+                while (i < self.sessions.items.len) {
+                    if (self.isSessionExpired(self.sessions.items[i], now_ms)) {
+                        const old = self.sessions.swapRemove(i);
+                        evicted.append(self.gpa, old) catch {
+                            self.sessions.append(self.gpa, old) catch {};
+                            break;
+                        };
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+
+            if (self.config.max_sessions > 0 and self.sessions.items.len >= self.config.max_sessions) {
+                if (self.config.evict_lru_on_full) {
+                    var lru_idx: ?usize = null;
+                    var oldest_ms: i64 = std.math.maxInt(i64);
+                    for (self.sessions.items, 0..) |existing, i| {
+                        // Only evict idle sessions not currently referenced by an active request or SSE stream.
+                        if (existing.ref_count.load(.acquire) == 1) {
+                            const ts = existing.last_active_ms.load(.acquire);
+                            if (ts < oldest_ms) {
+                                oldest_ms = ts;
+                                lru_idx = i;
+                            }
+                        }
+                    }
+                    if (lru_idx) |idx| {
+                        const old = self.sessions.swapRemove(idx);
+                        evicted.append(self.gpa, old) catch {
+                            self.sessions.append(self.gpa, old) catch {};
+                            return error.MaxSessionsReached;
+                        };
+                    } else {
+                        return error.MaxSessionsReached;
+                    }
+                } else {
+                    return error.MaxSessionsReached;
+                }
+            }
+
+            try self.sessions.append(self.gpa, s);
+        }
         return s;
     }
 
@@ -588,9 +705,7 @@ pub const StreamableHttpServer = struct {
         self.sessions_mutex.unlock(self.io);
 
         if (removed) |s| {
-            self.mcp_server.cancelSession(&s.id, "session deleted");
-            s.close(self.io);
-            s.release(self.gpa);
+            self.teardownSession(s, "session deleted");
             return .deleted;
         }
         return .not_found;
@@ -685,14 +800,13 @@ pub const StreamableHttpServer = struct {
     }
 
     const PostSseSink = struct {
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        session: *Session,
         bw: *std.http.BodyWriter,
+        next_event_id: u64 = 1,
 
         fn send(ctx: *anyopaque, raw_json: []const u8) anyerror!void {
             const self: *PostSseSink = @ptrCast(@alignCast(ctx));
-            const eid = try self.session.pushEvent(self.gpa, self.io, raw_json);
+            const eid = self.next_event_id;
+            self.next_event_id +|= 1;
             try writeSseEvent(&self.bw.writer, eid, raw_json);
             try self.bw.writer.flush();
             try self.bw.flush();
@@ -722,6 +836,10 @@ pub const StreamableHttpServer = struct {
             else => return try sendSimple(request, .bad_request, "{\"error\":\"failed to read request body\"}"),
         };
 
+        if (body.len > 0 and hdrs.content_type == null) {
+            return try sendSimple(request, .unsupported_media_type, "{\"error\":\"missing Content-Type: application/json\"}");
+        }
+
         const parsed_msg = jsonrpc.parseMessageBounded(arena, body, self.mcp_server.config.parse_limits) catch |err| {
             const code: i32 = switch (err) {
                 error.PayloadTooLarge => jsonrpc.ErrorCode.PAYLOAD_TOO_LARGE,
@@ -737,25 +855,82 @@ pub const StreamableHttpServer = struct {
             else => false,
         };
 
-        var session: *Session = undefined;
         if (is_initialize) {
-            session = self.createSession(principal) catch |err| switch (err) {
+            var temp_lifecycle = std.atomic.Value(u8).init(@backingInt(server_mod.LifecycleState.uninitialized));
+            var negotiated_version: []const u8 = protocol.PROTOCOL_VERSION;
+            const maybe_resp = try self.mcp_server.handleMessage(body, .{
+                .principal = principal,
+                .lifecycle_override = &temp_lifecycle,
+                .negotiated_protocol_version = &negotiated_version,
+            });
+            const resp = maybe_resp orelse {
+                return try sendSimple(request, .bad_request, "{\"error\":\"initialize produced no response\"}");
+            };
+            defer self.gpa.free(resp);
+
+            // Only register a session if initialize succeeded.
+            if (temp_lifecycle.load(.acquire) != @backingInt(server_mod.LifecycleState.initializing)) {
+                try request.respond(resp, .{
+                    .status = .ok,
+                    .keep_alive = false,
+                    .extra_headers = &.{
+                        .{ .name = "content-type", .value = "application/json" },
+                    },
+                });
+                return false;
+            }
+
+            const session = self.createSession(principal, negotiated_version, .initializing) catch |err| switch (err) {
                 error.MaxSessionsReached => return try sendSimple(request, .service_unavailable, "{\"error\":\"maximum sessions reached\"}"),
                 else => return err,
             };
-        } else {
-            const sid_hdr = hdrs.session_id orelse {
-                return try sendSimple(request, .bad_request, "{\"error\":\"missing Mcp-Session-Id header\"}");
-            };
-            session = self.findAndRetainSession(sid_hdr) orelse {
-                return try sendSimple(request, .not_found, "{\"error\":\"unknown Mcp-Session-Id\"}");
-            };
-            if (!std.mem.eql(u8, session.principal, principal)) {
-                session.release(self.gpa);
-                return try sendSimple(request, .forbidden, "{\"error\":\"session bound to a different principal\"}");
+            defer session.release(self.gpa);
+
+            const sid_slice: []const u8 = &session.id;
+            const wants_sse = acceptContains(hdrs.accept, "text/event-stream") and self.config.prefer_sse_when_accepted;
+            if (wants_sse) {
+                var stream_buf: [4096]u8 = undefined;
+                var bw = try request.respondStreaming(&stream_buf, .{
+                    .respond_options = .{
+                        .status = .ok,
+                        .keep_alive = false,
+                        .extra_headers = &.{
+                            .{ .name = "content-type", .value = "text/event-stream" },
+                            .{ .name = "cache-control", .value = "no-cache" },
+                            .{ .name = "x-accel-buffering", .value = "no" },
+                            .{ .name = "mcp-session-id", .value = sid_slice },
+                            .{ .name = "mcp-protocol-version", .value = session.protocol_version },
+                        },
+                    },
+                });
+                try writeSseEvent(&bw.writer, 1, resp);
+                try bw.writer.flush();
+                try bw.end();
+                return false;
             }
+
+            try request.respond(resp, .{
+                .status = .ok,
+                .keep_alive = false,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                    .{ .name = "mcp-session-id", .value = sid_slice },
+                    .{ .name = "mcp-protocol-version", .value = session.protocol_version },
+                },
+            });
+            return false;
         }
+
+        const sid_hdr = hdrs.session_id orelse {
+            return try sendSimple(request, .bad_request, "{\"error\":\"missing Mcp-Session-Id header\"}");
+        };
+        const session = self.findAndRetainSession(sid_hdr) orelse {
+            return try sendSimple(request, .not_found, "{\"error\":\"unknown Mcp-Session-Id\"}");
+        };
         defer session.release(self.gpa);
+        if (!std.mem.eql(u8, session.principal, principal)) {
+            return try sendSimple(request, .forbidden, "{\"error\":\"session bound to a different principal\"}");
+        }
 
         const sid_slice: []const u8 = &session.id;
 
@@ -765,13 +940,14 @@ pub const StreamableHttpServer = struct {
                     .principal = principal,
                     .session_id = sid_slice,
                     .lifecycle_override = &session.lifecycle,
+                    .min_log_level_override = &session.min_log_level,
                 });
                 try request.respond("", .{
                     .status = .accepted,
                     .keep_alive = false,
                     .extra_headers = &.{
                         .{ .name = "mcp-session-id", .value = sid_slice },
-                        .{ .name = "mcp-protocol-version", .value = protocol.PROTOCOL_VERSION },
+                        .{ .name = "mcp-protocol-version", .value = session.protocol_version },
                     },
                 });
                 return false;
@@ -791,27 +967,24 @@ pub const StreamableHttpServer = struct {
                                 .{ .name = "cache-control", .value = "no-cache" },
                                 .{ .name = "x-accel-buffering", .value = "no" },
                                 .{ .name = "mcp-session-id", .value = sid_slice },
-                                .{ .name = "mcp-protocol-version", .value = protocol.PROTOCOL_VERSION },
+                                .{ .name = "mcp-protocol-version", .value = session.protocol_version },
                             },
                         },
                     });
 
-                    var sse_sink = PostSseSink{
-                        .gpa = self.gpa,
-                        .io = self.io,
-                        .session = session,
-                        .bw = &bw,
-                    };
+                    var sse_sink = PostSseSink{ .bw = &bw };
 
                     const maybe_resp = try self.mcp_server.handleMessage(body, .{
                         .principal = principal,
                         .session_id = sid_slice,
                         .sink = .{ .ctx = &sse_sink, .send_fn = PostSseSink.send },
                         .lifecycle_override = &session.lifecycle,
+                        .min_log_level_override = &session.min_log_level,
                     });
                     if (maybe_resp) |resp| {
                         defer self.gpa.free(resp);
-                        const eid = try session.pushEvent(self.gpa, self.io, resp);
+                        const eid = sse_sink.next_event_id;
+                        sse_sink.next_event_id +|= 1;
                         try writeSseEvent(&bw.writer, eid, resp);
                         try bw.writer.flush();
                     }
@@ -823,6 +996,7 @@ pub const StreamableHttpServer = struct {
                     .principal = principal,
                     .session_id = sid_slice,
                     .lifecycle_override = &session.lifecycle,
+                    .min_log_level_override = &session.min_log_level,
                 });
                 if (maybe_resp) |resp| {
                     defer self.gpa.free(resp);
@@ -832,7 +1006,7 @@ pub const StreamableHttpServer = struct {
                         .extra_headers = &.{
                             .{ .name = "content-type", .value = "application/json" },
                             .{ .name = "mcp-session-id", .value = sid_slice },
-                            .{ .name = "mcp-protocol-version", .value = protocol.PROTOCOL_VERSION },
+                            .{ .name = "mcp-protocol-version", .value = session.protocol_version },
                         },
                     });
                 } else {
@@ -841,6 +1015,7 @@ pub const StreamableHttpServer = struct {
                         .keep_alive = false,
                         .extra_headers = &.{
                             .{ .name = "mcp-session-id", .value = sid_slice },
+                            .{ .name = "mcp-protocol-version", .value = session.protocol_version },
                         },
                     });
                 }
@@ -898,12 +1073,14 @@ pub const StreamableHttpServer = struct {
                     .{ .name = "cache-control", .value = "no-cache" },
                     .{ .name = "x-accel-buffering", .value = "no" },
                     .{ .name = "mcp-session-id", .value = sid_slice },
-                    .{ .name = "mcp-protocol-version", .value = protocol.PROTOCOL_VERSION },
+                    .{ .name = "mcp-protocol-version", .value = sess.protocol_version },
                 },
             },
         });
         // Flush response headers immediately so client sees SSE stream open.
         try bw.flush();
+
+        const keepalive_ms: i64 = @intCast(if (self.config.sse_keepalive_ms > 0) self.config.sse_keepalive_ms else 15_000);
 
         while (!self.stopping.load(.acquire) and !sess.closed.load(.acquire)) {
             var pending: std.ArrayList(SseEvent) = .empty;
@@ -924,8 +1101,22 @@ pub const StreamableHttpServer = struct {
                 }
             }
             if (pending.items.len == 0 and !sess.closed.load(.acquire) and !self.stopping.load(.acquire)) {
-                sess.cond.waitUncancelable(self.io, &sess.mutex);
+                const timed_out = if (sess.cond.waitTimeout(self.io, &sess.mutex, .{
+                    .duration = .{ .raw = .fromMilliseconds(keepalive_ms), .clock = .awake },
+                })) |_| false else |err| switch (err) {
+                    error.Timeout => true,
+                    error.Canceled => {
+                        sess.mutex.unlock(self.io);
+                        return false;
+                    },
+                };
                 sess.mutex.unlock(self.io);
+                if (timed_out and !sess.closed.load(.acquire) and !self.stopping.load(.acquire)) {
+                    bw.writer.writeAll(": keepalive\n\n") catch return false;
+                    bw.writer.flush() catch return false;
+                    bw.flush() catch return false;
+                    sess.touch(self.io);
+                }
                 continue;
             }
             sess.mutex.unlock(self.io);
@@ -935,6 +1126,7 @@ pub const StreamableHttpServer = struct {
             }
             bw.writer.flush() catch return false;
             bw.flush() catch return false;
+            sess.touch(self.io);
         }
 
         bw.end() catch {};

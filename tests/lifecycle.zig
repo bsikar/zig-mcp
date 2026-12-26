@@ -125,7 +125,7 @@ fn runMemoryServer(transport: *mcp.MemoryTransport, server: *mcp.Server) void {
     transport.serve(server, "test-principal") catch {};
 }
 
-test "MCP 2025-06-18 full lifecycle, pagination, resources, prompts, completions, logging, progress, policy" {
+test "MCP 2025-11-25 full lifecycle, pagination, resources, prompts, completions, logging, progress, policy" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -203,7 +203,7 @@ test "MCP 2025-06-18 full lifecycle, pagination, resources, prompts, completions
         defer r_init.deinit();
         try std.testing.expect(r_init.value.err == null);
         const res = r_init.value.result.?.object;
-        try std.testing.expectEqualStrings("2025-06-18", res.get("protocolVersion").?.string);
+        try std.testing.expectEqualStrings(mcp.PROTOCOL_VERSION, res.get("protocolVersion").?.string);
         try std.testing.expectEqualStrings("Use tools carefully.", res.get("instructions").?.string);
         const caps = res.get("capabilities").?.object;
         try std.testing.expect(caps.contains("tools"));
@@ -359,4 +359,114 @@ test "MCP 2025-06-18 full lifecycle, pagination, resources, prompts, completions
         try std.testing.expectEqual(@as(usize, 2), vals.len);
         try std.testing.expectEqualStrings("cpu0", vals[0].string);
     }
+}
+
+test "Client.readResponseFor buffers out-of-order responses and nextNotification rejects non-notifications" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const transport = try mcp.MemoryTransport.init(gpa, io);
+    defer transport.deinit();
+
+    var client = mcp.Client.init(gpa, transport);
+    defer client.deinit();
+
+    // Server sends response id=2 before response id=1.
+    try transport.sendToClient("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tag\":\"second\"}}");
+    try transport.sendToClient("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tag\":\"first\"}}");
+
+    var r1 = try client.readResponseFor(.{ .int = 1 });
+    defer r1.deinit();
+    try std.testing.expectEqualStrings("first", r1.value.result.?.object.get("tag").?.string);
+
+    // Buffered response id=2 must be returned without dropping.
+    var r2 = try client.readResponseFor(.{ .int = 2 });
+    defer r2.deinit();
+    try std.testing.expectEqualStrings("second", r2.value.result.?.object.get("tag").?.string);
+
+    // Non-notification frame passed to nextNotification must return error.UnexpectedMessage (no panic).
+    try transport.sendToClient("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}");
+    try std.testing.expectError(error.UnexpectedMessage, client.nextNotification());
+}
+
+test "Server isolates min_log_level and resource subscriptions per session" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const LogCounter = struct {
+        count: usize = 0,
+        fn send(ctx: *anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+        }
+    };
+
+    const logTool = struct {
+        fn call(ctx: *mcp.RequestContext, _: void) anyerror!mcp.ToolResult {
+            try ctx.log(.info, "iso", .{ .string = "info-msg" });
+            return try mcp.ToolResult.textAlloc(ctx.arena, "ok");
+        }
+    }.call;
+
+    var router = mcp.Router.init(gpa);
+    defer router.deinit();
+    try router.addTool(void, void, .{ .name = "emit_info" }, logTool);
+
+    var server = mcp.Server.init(gpa, io, &router, .{
+        .require_initialized = false,
+        .max_subscriptions = 1,
+    });
+    defer server.deinit();
+
+    var lvl_a = std.atomic.Value(u8).init(@backingInt(mcp.protocol.LogLevel.info));
+    var lvl_b = std.atomic.Value(u8).init(@backingInt(mcp.protocol.LogLevel.info));
+
+    // Session A raises its log level to emergency -> must NOT mute Session B.
+    const set_emerg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"emergency\"}}";
+    const r_set = (try server.handleMessage(set_emerg, .{
+        .session_id = "sess-a",
+        .min_log_level_override = &lvl_a,
+    })) orelse return error.TestUnexpectedResult;
+    defer gpa.free(r_set);
+
+    var sink_a = LogCounter{};
+    var sink_b = LogCounter{};
+    const call_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"emit_info\",\"arguments\":{}}}";
+
+    const ra = (try server.handleMessage(call_req, .{
+        .session_id = "sess-a",
+        .min_log_level_override = &lvl_a,
+        .sink = .{ .ctx = &sink_a, .send_fn = LogCounter.send },
+    })) orelse return error.TestUnexpectedResult;
+    defer gpa.free(ra);
+    try std.testing.expectEqual(@as(usize, 0), sink_a.count);
+
+    const rb = (try server.handleMessage(call_req, .{
+        .session_id = "sess-b",
+        .min_log_level_override = &lvl_b,
+        .sink = .{ .ctx = &sink_b, .send_fn = LogCounter.send },
+    })) orelse return error.TestUnexpectedResult;
+    defer gpa.free(rb);
+    try std.testing.expectEqual(@as(usize, 1), sink_b.count);
+
+    // Session A fills its max_subscriptions=1 quota -> Session B can still subscribe to the same URI.
+    const sub_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"ra8://r/1\"}}";
+    const r_sa = (try server.handleMessage(sub_req, .{ .session_id = "sess-a" })) orelse return error.TestUnexpectedResult;
+    defer gpa.free(r_sa);
+    try std.testing.expect(std.mem.indexOf(u8, r_sa, "\"result\"") != null);
+
+    const r_sb = (try server.handleMessage(sub_req, .{ .session_id = "sess-b" })) orelse return error.TestUnexpectedResult;
+    defer gpa.free(r_sb);
+    try std.testing.expect(std.mem.indexOf(u8, r_sb, "\"result\"") != null);
+
+    // Session A unsubscribing does NOT affect Session B.
+    const unsub_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/unsubscribe\",\"params\":{\"uri\":\"ra8://r/1\"}}";
+    const r_ua = (try server.handleMessage(unsub_req, .{ .session_id = "sess-a" })) orelse return error.TestUnexpectedResult;
+    defer gpa.free(r_ua);
+    try std.testing.expect(!server.isSubscribedForSession("sess-a", "ra8://r/1"));
+    try std.testing.expect(server.isSubscribedForSession("sess-b", "ra8://r/1"));
+
+    // removeSessionSubscriptions cleans up Session B cleanly.
+    server.removeSessionSubscriptions("sess-b");
+    try std.testing.expect(!server.isSubscribedForSession("sess-b", "ra8://r/1"));
 }

@@ -103,4 +103,50 @@ pub fn main(init: std.process.Init) !void {
     if (median_ns >= 10 * std.time.ns_per_ms) {
         return error.StdioPipeLatencyTooHigh;
     }
+
+    // 3. Broken stdout pipe regression test: close stdout while stdin stays open;
+    // child must exit cleanly without deadlocking inside reader_thread.join().
+    var child2 = try std.process.spawn(io, .{
+        .argv = &.{echo_exe},
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    const c2_in = child2.stdin.?;
+    const c2_out = child2.stdout.?;
+    var w2 = c2_in.writerStreaming(io, &wbuf);
+    var r2 = c2_out.readerStreaming(io, &rbuf);
+
+    try w2.interface.writeAll(init_req);
+    try w2.interface.flush();
+    const init2 = try readLineAlloc(gpa, &r2.interface);
+    gpa.free(init2);
+
+    try w2.interface.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    try w2.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"pre-close\"}}}\n");
+    try w2.interface.flush();
+    const echo2 = try readLineAlloc(gpa, &r2.interface);
+    gpa.free(echo2);
+
+    // Allow the finished echo worker to mark done, then send ping so serve() reaps it.
+    io.sleep(.fromMilliseconds(10), .awake) catch {};
+    try w2.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n");
+    try w2.interface.flush();
+    const ping2 = try readLineAlloc(gpa, &r2.interface);
+    gpa.free(ping2);
+
+    // Close stdout read end while keeping stdin OPEN, then trigger writeFrame failure.
+    c2_out.close(io);
+    child2.stdout = null;
+    try w2.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}\n");
+    try w2.interface.flush();
+
+    // Child must terminate cleanly even though c2_in is STILL open.
+    const term2 = try child2.wait(io);
+    c2_in.close(io);
+    child2.stdin = null;
+    switch (term2) {
+        .exited => |code| if (code != 0) return error.NonZeroChildExit,
+        else => return error.AbnormalChildExit,
+    }
 }

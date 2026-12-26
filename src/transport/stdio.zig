@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const jsonrpc = @import("../jsonrpc.zig");
 const router_mod = @import("../router.zig");
 const server_mod = @import("../server.zig");
@@ -34,6 +35,8 @@ pub const StdioTransport = struct {
     queue_buf: [64]IncomingFrame = undefined,
     queue: std.Io.Queue(IncomingFrame) = undefined,
     reaped_workers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    reader_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, config: StdioConfig) StdioTransport {
         return .{
@@ -73,7 +76,10 @@ pub const StdioTransport = struct {
     }
 
     fn readerThreadMain(self: *StdioTransport) void {
-        defer self.queue.close(self.io);
+        defer {
+            self.reader_exited.store(true, .release);
+            self.queue.close(self.io);
+        }
 
         var read_buf: [4096]u8 = undefined;
         var reader = self.in_file.readerStreaming(self.io, &read_buf);
@@ -81,7 +87,18 @@ pub const StdioTransport = struct {
         var accum = LineAccumulator.init(self.gpa, self.max_line_bytes);
         defer accum.deinit();
 
-        while (true) {
+        while (!self.stopping.load(.acquire)) {
+            if (comptime builtin.os.tag != .windows) {
+                if (reader.interface.bufferedLen() == 0) {
+                    var fds = [_]std.posix.pollfd{.{
+                        .fd = self.in_file.handle,
+                        .events = std.posix.POLL.IN,
+                        .revents = 0,
+                    }};
+                    const ready = std.posix.poll(&fds, 50) catch return;
+                    if (ready == 0) continue;
+                }
+            }
             const avail = reader.interface.peekGreedy(1) catch |err| switch (err) {
                 error.EndOfStream => {
                     if (accum.finishEof() catch return) |frame| {
@@ -164,18 +181,33 @@ pub const StdioTransport = struct {
         }
     }
 
-    fn shouldRunAsync(raw_line: []const u8) bool {
-        return std.mem.indexOf(u8, raw_line, "\"tools/call\"") != null;
+    fn shouldRunAsync(self: *const StdioTransport, raw_line: []const u8) bool {
+        return jsonrpc.isRequestMethod(self.gpa, raw_line, "tools/call");
     }
 
-    /// Runs the blocking stdio server loop until EOF on `in_file`.
+    fn cancelReaderIo(self: *StdioTransport) void {
+        if (comptime builtin.os.tag == .windows) {
+            var spin: usize = 0;
+            while (!self.reader_exited.load(.acquire) and spin < 200) : (spin += 1) {
+                var iosb: std.os.windows.IO_STATUS_BLOCK = undefined;
+                _ = std.os.windows.ntdll.NtCancelIoFileEx(self.in_file.handle, null, &iosb);
+                self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+    }
+
+    /// Runs the blocking stdio server loop until EOF on `in_file` or write failure on `out_file`.
     pub fn serve(self: *StdioTransport, server: *server_mod.Server) !void {
+        self.stopping.store(false, .release);
+        self.reader_exited.store(false, .release);
         self.queue = .init(&self.queue_buf);
 
         const reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{self});
         var workers: std.ArrayList(WorkerSlot) = .empty;
         defer {
+            self.stopping.store(true, .release);
             self.queue.close(self.io);
+            self.cancelReaderIo();
             reader_thread.join();
             for (workers.items) |slot| {
                 slot.thread.join();
@@ -212,7 +244,7 @@ pub const StdioTransport = struct {
                     self.writeFrame(err_resp) catch break;
                 },
                 .line => |raw_line| {
-                    if (shouldRunAsync(raw_line) and workers.items.len < self.max_concurrent_tool_calls) {
+                    if (self.shouldRunAsync(raw_line) and workers.items.len < self.max_concurrent_tool_calls) {
                         var spawned = false;
                         if (workers.ensureUnusedCapacity(self.gpa, 1)) |_| {
                             if (self.gpa.create(std.atomic.Value(bool))) |done| {

@@ -123,10 +123,10 @@ pub const MemoryTransport = struct {
         }
     }
 
-    fn shouldRunAsync(raw_msg: []const u8) bool {
+    fn shouldRunAsync(self: *const MemoryTransport, raw_msg: []const u8) bool {
         // Dispatch `tools/call` on a worker thread so `notifications/cancelled`
         // arriving on the transport thread takes effect immediately.
-        return std.mem.indexOf(u8, raw_msg, "\"tools/call\"") != null;
+        return jsonrpc.isRequestMethod(self.gpa, raw_msg, "tools/call");
     }
 
     /// Runs the MCP server loop on this transport until `c2s` is closed.
@@ -147,7 +147,7 @@ pub const MemoryTransport = struct {
             };
             self.reapFinishedWorkers(&workers);
 
-            if (shouldRunAsync(raw_msg)) {
+            if (self.shouldRunAsync(raw_msg)) {
                 var spawned = false;
                 if (workers.ensureUnusedCapacity(self.gpa, 1)) |_| {
                     if (self.gpa.create(std.atomic.Value(bool))) |done| {

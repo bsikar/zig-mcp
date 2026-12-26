@@ -99,7 +99,7 @@ test "cross-session CancelRegistry isolation prevents session B from cancelling 
     try std.testing.expect(!tok_a.isCancelled());
 
     // Session B unregisters id=1 -> Session A must still exist and remain uncancelled.
-    reg.unregister(io, "session-b", .{ .int = 1 });
+    reg.unregisterToken(io, tok_b);
     try std.testing.expect(!tok_a.isCancelled());
 
     // Null session (stdio) cannot cancel Session A either.
@@ -109,7 +109,7 @@ test "cross-session CancelRegistry isolation prevents session B from cancelling 
     // Session A cancels its own id=1 -> succeeds.
     try std.testing.expect(reg.cancel(io, "session-a", .{ .int = 1 }, "a cancelled"));
     try std.testing.expect(tok_a.isCancelled());
-    reg.unregister(io, "session-a", .{ .int = 1 });
+    reg.unregisterToken(io, tok_a);
 
     // 2. End-to-end multi-session Server.handleMessage isolation check.
     var state = SlowState{};

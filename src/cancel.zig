@@ -178,20 +178,4 @@ pub const CancelRegistry = struct {
             }
         }
     }
-
-    pub fn unregister(self: *CancelRegistry, io: std.Io, session_id: ?[]const u8, id: jsonrpc.Id) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        var i: usize = 0;
-        while (i < self.entries.items.len) : (i += 1) {
-            const e = self.entries.items[i];
-            if (sessionEql(e.session_id, session_id) and e.id.eql(id)) {
-                const entry = self.entries.swapRemove(i);
-                if (entry.session_id) |sid| self.gpa.free(sid);
-                if (entry.owned_str) |s| self.gpa.free(s);
-                self.gpa.destroy(entry.state);
-                return;
-            }
-        }
-    }
 };

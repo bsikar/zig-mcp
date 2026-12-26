@@ -3,7 +3,7 @@ const jsonrpc = @import("jsonrpc.zig");
 const protocol = @import("protocol.zig");
 const memory_mod = @import("transport/memory.zig");
 
-/// Deterministic MCP `2025-06-18` client built over `MemoryTransport` (or custom send/recv callbacks).
+/// Deterministic MCP `2025-11-25` client built over `MemoryTransport` (or custom send/recv callbacks).
 pub const Client = struct {
     gpa: std.mem.Allocator,
     transport: *memory_mod.MemoryTransport,
@@ -15,6 +15,7 @@ pub const Client = struct {
         .max_bytes = 4 * 1024 * 1024,
     },
     notifications: std.ArrayList([]u8) = .empty,
+    responses: std.ArrayList([]u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, transport: *memory_mod.MemoryTransport) Client {
         return .{
@@ -26,6 +27,8 @@ pub const Client = struct {
     pub fn deinit(self: *Client) void {
         for (self.notifications.items) |n| self.gpa.free(n);
         self.notifications.deinit(self.gpa);
+        for (self.responses.items) |r| self.gpa.free(r);
+        self.responses.deinit(self.gpa);
     }
 
     fn allocId(self: *Client) jsonrpc.Id {
@@ -51,8 +54,26 @@ pub const Client = struct {
     }
 
     /// Waits for the JSON-RPC response matching `expected_id`, buffering any interleaved
-    /// server notifications in `self.notifications`.
+    /// server notifications in `self.notifications` and out-of-order responses in `self.responses`.
     pub fn readResponseFor(self: *Client, expected_id: jsonrpc.Id) !jsonrpc.Parsed(jsonrpc.Response) {
+        for (self.responses.items, 0..) |buffered, i| {
+            var arena = std.heap.ArenaAllocator.init(self.gpa);
+            var arena_owned = true;
+            defer if (arena_owned) arena.deinit();
+
+            const owned_raw = try arena.allocator().dupe(u8, buffered);
+            const msg = try jsonrpc.parseMessageBounded(arena.allocator(), owned_raw, self.parse_limits);
+            if (msg == .response) {
+                const resp = msg.response;
+                if (resp.id == null or resp.id.?.eql(expected_id)) {
+                    const removed = self.responses.orderedRemove(i);
+                    self.gpa.free(removed);
+                    arena_owned = false;
+                    return .{ .arena = arena, .value = resp };
+                }
+            }
+        }
+
         while (true) {
             const raw = try self.transport.recvFromServer();
             var raw_owned = true;
@@ -75,6 +96,8 @@ pub const Client = struct {
                             arena_owned = false;
                             return .{ .arena = arena, .value = final_resp };
                         }
+                        try self.responses.append(self.gpa, raw);
+                        raw_owned = false;
                     } else {
                         arena_owned = false;
                         return .{ .arena = arena, .value = final_resp };
@@ -92,21 +115,17 @@ pub const Client = struct {
 
     /// Reads one pending notification directly from the server stream (or buffered notifications).
     pub fn nextNotification(self: *Client) !jsonrpc.Parsed(jsonrpc.Notification) {
-        if (self.notifications.items.len > 0) {
-            const raw = self.notifications.orderedRemove(0);
-            defer self.gpa.free(raw);
-            var arena = std.heap.ArenaAllocator.init(self.gpa);
-            errdefer arena.deinit();
-            const owned_raw = try arena.allocator().dupe(u8, raw);
-            const msg = try jsonrpc.parseMessageBounded(arena.allocator(), owned_raw, self.parse_limits);
-            return .{ .arena = arena, .value = msg.notification };
-        }
-        const raw = try self.transport.recvFromServer();
+        const raw = if (self.notifications.items.len > 0)
+            self.notifications.orderedRemove(0)
+        else
+            try self.transport.recvFromServer();
         defer self.gpa.free(raw);
+
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
         const owned_raw = try arena.allocator().dupe(u8, raw);
         const msg = try jsonrpc.parseMessageBounded(arena.allocator(), owned_raw, self.parse_limits);
+        if (msg != .notification) return error.UnexpectedMessage;
         return .{ .arena = arena, .value = msg.notification };
     }
 
