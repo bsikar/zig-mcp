@@ -6,10 +6,10 @@ used by [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator) and
 
 ## How to Use
 
-Fetch and pin `v0.1.1` in `build.zig.zon`:
+Fetch and pin `v0.2.0` in `build.zig.zon`:
 
 ```bash
-zig fetch --save https://github.com/bsikar/zig-mcp/archive/refs/tags/v0.1.1.tar.gz
+zig fetch --save https://github.com/bsikar/zig-mcp/archive/refs/tags/v0.2.0.tar.gz
 ```
 
 Wire the module in `build.zig` with empty dependency options so Zig `0.17.0` deduplicates the `mcp` module cleanly:
