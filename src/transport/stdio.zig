@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const jsonrpc = @import("../jsonrpc.zig");
 const router_mod = @import("../router.zig");
 const server_mod = @import("../server.zig");
@@ -35,8 +34,6 @@ pub const StdioTransport = struct {
     queue_buf: [64]IncomingFrame = undefined,
     queue: std.Io.Queue(IncomingFrame) = undefined,
     reaped_workers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    reader_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, config: StdioConfig) StdioTransport {
         return .{
@@ -76,10 +73,7 @@ pub const StdioTransport = struct {
     }
 
     fn readerThreadMain(self: *StdioTransport) void {
-        defer {
-            self.reader_exited.store(true, .release);
-            self.queue.close(self.io);
-        }
+        defer self.queue.close(self.io);
 
         var read_buf: [4096]u8 = undefined;
         var reader = self.in_file.readerStreaming(self.io, &read_buf);
@@ -87,18 +81,7 @@ pub const StdioTransport = struct {
         var accum = LineAccumulator.init(self.gpa, self.max_line_bytes);
         defer accum.deinit();
 
-        while (!self.stopping.load(.acquire)) {
-            if (comptime builtin.os.tag != .windows) {
-                if (reader.interface.bufferedLen() == 0) {
-                    var fds = [_]std.posix.pollfd{.{
-                        .fd = self.in_file.handle,
-                        .events = std.posix.POLL.IN,
-                        .revents = 0,
-                    }};
-                    const ready = std.posix.poll(&fds, 50) catch return;
-                    if (ready == 0) continue;
-                }
-            }
+        while (true) {
             const avail = reader.interface.peekGreedy(1) catch |err| switch (err) {
                 error.EndOfStream => {
                     if (accum.finishEof() catch return) |frame| {
@@ -185,35 +168,15 @@ pub const StdioTransport = struct {
         return jsonrpc.isRequestMethod(self.gpa, raw_line, "tools/call");
     }
 
-    fn cancelReaderIo(self: *StdioTransport) void {
-        if (comptime builtin.os.tag == .windows) {
-            const win = struct {
-                extern "kernel32" fn CancelIoEx(
-                    hFile: std.os.windows.HANDLE,
-                    lpOverlapped: ?*anyopaque,
-                ) callconv(.winapi) std.os.windows.BOOL;
-            };
-            var spin: usize = 0;
-            while (!self.reader_exited.load(.acquire) and spin < 200) : (spin += 1) {
-                _ = win.CancelIoEx(self.in_file.handle, null);
-                self.io.sleep(.fromMilliseconds(1), .awake) catch {};
-            }
-        }
-    }
-
     /// Runs the blocking stdio server loop until EOF on `in_file` or write failure on `out_file`.
     pub fn serve(self: *StdioTransport, server: *server_mod.Server) !void {
-        self.stopping.store(false, .release);
-        self.reader_exited.store(false, .release);
         self.queue = .init(&self.queue_buf);
 
-        const reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{self});
+        var reader_future = try self.io.concurrent(readerThreadMain, .{self});
         var workers: std.ArrayList(WorkerSlot) = .empty;
         defer {
-            self.stopping.store(true, .release);
             self.queue.close(self.io);
-            self.cancelReaderIo();
-            reader_thread.join();
+            reader_future.cancel(self.io);
             for (workers.items) |slot| {
                 slot.thread.join();
                 self.gpa.destroy(slot.done);
