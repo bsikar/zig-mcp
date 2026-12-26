@@ -2,7 +2,7 @@
 
 Pure-Zig (`0.17.0`, zero external dependencies) Model Context Protocol (`2025-11-25`) library
 used by [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator) and
-[bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader).
+[bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader).
 
 ## How to Use
 
@@ -85,4 +85,4 @@ Part of the RA8 Zig stack alongside [bsikar/fw-rpc](https://github.com/bsikar/fw
 [bsikar/ra8-target-model](https://github.com/bsikar/ra8-target-model),
 [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware),
 [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator), and
-[bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader).
+[bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader).
