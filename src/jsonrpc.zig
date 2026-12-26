@@ -406,6 +406,75 @@ pub fn parseMessageOwned(
     return .{ .arena = arena, .value = msg };
 }
 
+/// Returns true iff `raw_input` is a top-level JSON object with a string `"method"`
+/// equal to `expected_method` (handling JSON escapes such as `"tools\/call"`) and
+/// a string or numeric `"id"` field (i.e. a JSON-RPC request, not a notification).
+pub fn isRequestMethod(
+    gpa: std.mem.Allocator,
+    raw_input: []const u8,
+    expected_method: []const u8,
+) bool {
+    var scanner = std.json.Scanner.initCompleteInput(gpa, raw_input);
+    defer scanner.deinit();
+
+    const first = scanner.next() catch return false;
+    if (first != .object_begin) return false;
+
+    var matched_method = false;
+    var has_id = false;
+
+    while (true) {
+        const key_tt = scanner.peekNextTokenType() catch return false;
+        if (key_tt == .object_end) return matched_method and has_id;
+        if (key_tt != .string) return false;
+
+        const key_tok = scanner.nextAlloc(gpa, .alloc_if_needed) catch return false;
+        const key_kind: enum { other, method, id } = switch (key_tok) {
+            .string => |s| if (std.mem.eql(u8, s, "method"))
+                .method
+            else if (std.mem.eql(u8, s, "id"))
+                .id
+            else
+                .other,
+            .allocated_string => |s| blk: {
+                defer gpa.free(s);
+                break :blk if (std.mem.eql(u8, s, "method"))
+                    .method
+                else if (std.mem.eql(u8, s, "id"))
+                    .id
+                else
+                    .other;
+            },
+            else => return false,
+        };
+
+        switch (key_kind) {
+            .method => {
+                const val_tt = scanner.peekNextTokenType() catch return false;
+                if (val_tt != .string) return false;
+                const val_tok = scanner.nextAlloc(gpa, .alloc_if_needed) catch return false;
+                matched_method = switch (val_tok) {
+                    .string => |s| std.mem.eql(u8, s, expected_method),
+                    .allocated_string => |s| blk: {
+                        defer gpa.free(s);
+                        break :blk std.mem.eql(u8, s, expected_method);
+                    },
+                    else => return false,
+                };
+            },
+            .id => {
+                const val_tt = scanner.peekNextTokenType() catch return false;
+                has_id = (val_tt == .string or val_tt == .number);
+                scanner.skipValue() catch return false;
+            },
+            .other => {
+                scanner.skipValue() catch return false;
+            },
+        }
+        if (matched_method and has_id) return true;
+    }
+}
+
 pub fn stringifyAlloc(allocator: std.mem.Allocator, value: anytype) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -573,7 +642,86 @@ fn decodeInt(comptime T: type, val: std.json.Value, comptime allow_hex_string: b
     }
 }
 
+fn structAllowsAdditionalProperties(comptime T: type) bool {
+    if (!@hasDecl(T, "mcp_meta")) return false;
+    const meta = T.mcp_meta;
+    if (!@hasField(@TypeOf(meta), "additional_properties")) return false;
+    return meta.additional_properties;
+}
+
+fn structHasField(comptime T: type, name: []const u8) bool {
+    inline for (@typeInfo(T).@"struct".field_names) |fname| {
+        if (std.mem.eql(u8, fname, name)) return true;
+    }
+    return false;
+}
+
+fn isStringFieldType(comptime F: type) bool {
+    const Base = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+    return Base == []const u8 or Base == []u8;
+}
+
+fn validateFieldConstraints(comptime Parent: type, comptime field_name: []const u8, value: anytype) DecodeError!void {
+    const V = @TypeOf(value);
+    if (@typeInfo(V) == .optional) {
+        if (value) |inner| {
+            return validateFieldConstraints(Parent, field_name, inner);
+        }
+        return;
+    }
+    if (comptime !@hasDecl(Parent, "mcp_meta")) return;
+    const meta = Parent.mcp_meta;
+    if (comptime !@hasField(@TypeOf(meta), "fields")) return;
+    if (comptime !@hasField(@TypeOf(meta.fields), field_name)) return;
+    const fm = @field(meta.fields, field_name);
+    const FM = @TypeOf(fm);
+
+    if (comptime @hasField(FM, "minimum")) {
+        switch (@typeInfo(V)) {
+            .int => {
+                if (comptime @typeInfo(@TypeOf(fm.minimum)) == .float or @typeInfo(@TypeOf(fm.minimum)) == .comptime_float) {
+                    if (@as(f64, @floatFromInt(value)) < @as(f64, fm.minimum)) return error.InvalidParams;
+                } else {
+                    if (@as(i128, value) < @as(i128, fm.minimum)) return error.InvalidParams;
+                }
+            },
+            .float => {
+                if (@as(f64, value) < @as(f64, fm.minimum)) return error.InvalidParams;
+            },
+            else => {},
+        }
+    }
+    if (comptime @hasField(FM, "maximum")) {
+        switch (@typeInfo(V)) {
+            .int => {
+                if (comptime @typeInfo(@TypeOf(fm.maximum)) == .float or @typeInfo(@TypeOf(fm.maximum)) == .comptime_float) {
+                    if (@as(f64, @floatFromInt(value)) > @as(f64, fm.maximum)) return error.InvalidParams;
+                } else {
+                    if (@as(i128, value) > @as(i128, fm.maximum)) return error.InvalidParams;
+                }
+            },
+            .float => {
+                if (@as(f64, value) > @as(f64, fm.maximum)) return error.InvalidParams;
+            },
+            else => {},
+        }
+    }
+    if (comptime (V == []const u8 or V == []u8)) {
+        if (comptime (@hasField(FM, "min_length") or @hasField(FM, "max_length"))) {
+            const str_len = std.unicode.utf8CountCodepoints(value) catch value.len;
+            if (comptime @hasField(FM, "min_length")) {
+                if (str_len < @as(usize, fm.min_length)) return error.InvalidParams;
+            }
+            if (comptime @hasField(FM, "max_length")) {
+                if (str_len > @as(usize, fm.max_length)) return error.InvalidParams;
+            }
+        }
+    }
+}
+
 /// Decodes a `std.json.Value` into a typed Zig value using `allocator` (typically a request arena).
+/// Enforces `mcp_meta` `additional_properties`, `minimum`, `maximum`, `min_length`, and `max_length`.
+/// (`pattern` is emitted as a JSON Schema hint only; regex matching is out of scope for zero-dep Zig.)
 pub fn decodeValue(comptime T: type, allocator: std.mem.Allocator, val: std.json.Value) DecodeError!T {
     return decodeValueWithHint(T, allocator, val, false);
 }
@@ -586,7 +734,9 @@ fn decodeValueWithHint(
 ) DecodeError!T {
     if (T == std.json.Value) return val;
     if (T == void) {
-        if (val == .null or val == .object) return {};
+        if (val == .null) return {};
+        if (val == .object and val.object.count() == 0) return {};
+        if (val == .array and val.array.items.len == 0) return {};
         return error.InvalidParams;
     }
 
@@ -649,12 +799,30 @@ fn decodeValueWithHint(
         .@"struct" => |st| {
             if (val != .object) return error.InvalidParams;
             const obj = val.object;
+            if (comptime !structAllowsAdditionalProperties(T)) {
+                var it = obj.iterator();
+                while (it.next()) |entry| {
+                    if (!structHasField(T, entry.key_ptr.*)) {
+                        return error.InvalidParams;
+                    }
+                }
+            }
             var result: T = undefined;
             inline for (st.field_names, st.field_types, st.field_attrs) |fname, ftype, fattr| {
                 const hex_hint = comptime fieldAllowsHexInt(T, fname);
                 if (obj.get(fname)) |fv| {
-                    @field(result, fname) = try decodeValueWithHint(ftype, allocator, fv, hex_hint);
+                    if (comptime isStringFieldType(ftype)) {
+                        if (fv == .string) {
+                            try validateFieldConstraints(T, fname, fv.string);
+                        }
+                    }
+                    const decoded_val = try decodeValueWithHint(ftype, allocator, fv, hex_hint);
+                    if (comptime !isStringFieldType(ftype)) {
+                        try validateFieldConstraints(T, fname, decoded_val);
+                    }
+                    @field(result, fname) = decoded_val;
                 } else if (fattr.defaultValue(ftype)) |def_val| {
+                    try validateFieldConstraints(T, fname, def_val);
                     @field(result, fname) = def_val;
                 } else if (@typeInfo(ftype) == .optional) {
                     @field(result, fname) = null;
@@ -696,7 +864,10 @@ fn decodeValueWithHint(
 
 /// Decodes optional JSON params into `T` (treats null/missing params as empty object `{}`).
 pub fn decodeParams(comptime T: type, allocator: std.mem.Allocator, params: ?std.json.Value) DecodeError!T {
-    if (T == void) return {};
+    if (T == void) {
+        if (params) |p| return try decodeValue(void, allocator, p);
+        return {};
+    }
     if (params) |p| {
         return try decodeValue(T, allocator, p);
     }
@@ -913,4 +1084,102 @@ test "JSON unicode escape edge cases: valid surrogates pass, malformed escapes f
     for (bad_unicode) |bad| {
         try std.testing.expectError(error.InvalidJson, parseValueOwned(gpa, bad, .{}));
     }
+}
+
+test "decodeValue enforces mcp_meta additionalProperties, minimum, maximum, min_length, max_length" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const StrictParams = struct {
+        count: u16 = 4,
+        ratio: f64 = 0.5,
+        name: []const u8,
+        tag: ?[]const u8 = null,
+
+        pub const mcp_meta = .{
+            .fields = .{
+                .count = .{ .minimum = 1, .maximum = 100 },
+                .ratio = .{ .minimum = 0.0, .maximum = 1.0 },
+                .name = .{ .min_length = 2, .max_length = 5 },
+                .tag = .{ .min_length = 1, .max_length = 4 },
+            },
+        };
+    };
+
+    const OpenParams = struct {
+        x: i32,
+        pub const mcp_meta = .{ .additional_properties = true };
+    };
+
+    // Valid exact boundaries pass.
+    {
+        const v = try parseValueBounded(alloc, "{\"count\":1,\"ratio\":1.0,\"name\":\"ab\",\"tag\":\"wxyz\"}", .{});
+        const d = try decodeValue(StrictParams, alloc, v);
+        try std.testing.expectEqual(@as(u16, 1), d.count);
+        try std.testing.expectEqual(@as(f64, 1.0), d.ratio);
+        try std.testing.expectEqualStrings("ab", d.name);
+        try std.testing.expectEqualStrings("wxyz", d.tag.?);
+    }
+
+    // Violations must fail with InvalidParams.
+    const invalid_cases = [_][]const u8{
+        "{\"name\":\"ab\",\"extra\":1}",
+        "{\"count\":0,\"name\":\"ab\"}",
+        "{\"count\":101,\"name\":\"ab\"}",
+        "{\"ratio\":-0.1,\"name\":\"ab\"}",
+        "{\"ratio\":1.1,\"name\":\"ab\"}",
+        "{\"name\":\"a\"}",
+        "{\"name\":\"abcdef\"}",
+        "{\"name\":\"ab\",\"tag\":\"\"}",
+        "{\"name\":\"ab\",\"tag\":\"12345\"}",
+    };
+    for (invalid_cases) |raw| {
+        const v = try parseValueBounded(alloc, raw, .{});
+        try std.testing.expectError(error.InvalidParams, decodeValue(StrictParams, alloc, v));
+    }
+
+    // Struct opting into additional_properties = true accepts unknown keys.
+    {
+        const v = try parseValueBounded(alloc, "{\"x\":7,\"extra\":\"ok\"}", .{});
+        const d = try decodeValue(OpenParams, alloc, v);
+        try std.testing.expectEqual(@as(i32, 7), d.x);
+    }
+
+    // void rejects non-empty parameter objects.
+    {
+        const v_bad = try parseValueBounded(alloc, "{\"unexpected\":true}", .{});
+        try std.testing.expectError(error.InvalidParams, decodeParams(void, alloc, v_bad));
+        const v_ok = try parseValueBounded(alloc, "{}", .{});
+        try decodeParams(void, alloc, v_ok);
+    }
+}
+
+test "isRequestMethod inspects parsed JSON-RPC method field and ignores embedded strings" {
+    const gpa = std.testing.allocator;
+
+    // Normal request matches.
+    try std.testing.expect(isRequestMethod(
+        gpa,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"x\"}}",
+        "tools/call",
+    ));
+    // JSON-escaped slash matches ("tools\/call").
+    try std.testing.expect(isRequestMethod(
+        gpa,
+        "{\"jsonrpc\":\"2.0\",\"params\":{},\"method\":\"tools\\/call\",\"id\":\"req-2\"}",
+        "tools/call",
+    ));
+    // Substring "tools/call" inside params of another method MUST NOT match.
+    try std.testing.expect(!isRequestMethod(
+        gpa,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"\\\"tools/call\\\"\",\"version\":\"1\"}}}",
+        "tools/call",
+    ));
+    // Notification without id MUST NOT match.
+    try std.testing.expect(!isRequestMethod(
+        gpa,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{}}",
+        "tools/call",
+    ));
 }

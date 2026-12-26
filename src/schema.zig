@@ -7,6 +7,10 @@ pub const DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema";
 /// - Ensures `mcp_meta` contains only recognized keys.
 /// - Ensures every field listed in `mcp_meta.fields` exists on `T` (`@hasField(T, name)`).
 /// - Ensures every per-field metadata struct contains only recognized keys.
+///
+/// Runtime decoding (`jsonrpc.decodeValue`) enforces `additional_properties`, `minimum`,
+/// `maximum`, `min_length`, and `max_length`. `pattern` is emitted as a JSON Schema hint only
+/// (regex evaluation is out of scope for zero-dependency Zig).
 pub fn verifyMeta(comptime T: type) void {
     if (@typeInfo(T) != .@"struct") return;
     if (!@hasDecl(T, "mcp_meta")) return;

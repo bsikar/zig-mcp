@@ -218,72 +218,24 @@ pub const Router = struct {
         self.completion_handler = handler;
     }
 
-    /// Registers a typed tool handler whose input schema (and optional outputSchema) is
-    /// generated at comptime from `Params` and `Output`.
-    ///
-    /// `handler_fn` may have signature:
-    /// - `fn (*RequestContext, Params) anyerror!protocol.ToolResult`
-    /// - `fn (*RequestContext, Params) anyerror!Output` (when `Output != void`, auto-populates `structuredContent` + JSON text)
-    pub fn addTool(
-        self: *Router,
-        comptime Params: type,
-        comptime Output: type,
-        spec: ToolSpec,
-        comptime handler_fn: anytype,
-    ) std.mem.Allocator.Error!void {
-        const input_schema = comptime schema.generateRootSchema(Params);
-        const output_schema: ?protocol.RawJson = if (Output != void)
-            .{ .bytes = comptime schema.generateRootSchema(Output) }
-        else
-            null;
-
-        const Wrapper = struct {
-            fn call(_: ?*anyopaque, ctx: *RequestContext, raw_args: ?std.json.Value) anyerror!protocol.ToolResult {
-                const decoded = try jsonrpc.decodeParams(Params, ctx.arena, raw_args);
-                const ret = try handler_fn(ctx, decoded);
-                const RetT = @TypeOf(ret);
-                if (RetT == protocol.ToolResult) {
-                    return ret;
-                }
-                const json_text = try jsonrpc.stringifyAlloc(ctx.arena, ret);
-                const sc_val = try jsonrpc.parseValueBounded(ctx.arena, json_text, .{
-                    .max_depth = 32,
-                    .max_keys = 1024,
-                    .max_array_items = 65536,
-                    .max_bytes = 16 * 1024 * 1024,
-                });
-                const blocks = try ctx.arena.alloc(protocol.ContentBlock, 1);
-                blocks[0] = .{ .text = .{ .text = json_text } };
-                return .{
-                    .content = blocks,
-                    .structuredContent = sc_val,
-                };
-            }
+    fn wrapToolResult(ctx: *RequestContext, ret: anytype) anyerror!protocol.ToolResult {
+        if (@TypeOf(ret) == protocol.ToolResult) return ret;
+        const json_text = try jsonrpc.stringifyAlloc(ctx.arena, ret);
+        const blocks = try ctx.arena.alloc(protocol.ContentBlock, 1);
+        blocks[0] = .{ .text = .{ .text = json_text } };
+        return .{
+            .content = blocks,
+            .structuredContent = .{ .bytes = json_text },
         };
-
-        try self.tools.append(self.gpa, .{
-            .def = .{
-                .name = spec.name,
-                .title = spec.title,
-                .description = spec.description,
-                .inputSchema = .{ .bytes = input_schema },
-                .outputSchema = output_schema,
-                .annotations = spec.annotations,
-            },
-            .userdata = null,
-            .dispatch = Wrapper.call,
-        });
     }
 
-    /// Registers a typed tool handler with an explicit typed `userdata` pointer.
-    /// `handler_fn` has signature `fn (*UserData, *RequestContext, Params) anyerror!(ToolResult | Output)`.
-    pub fn addToolWithContext(
+    fn addToolInternal(
         self: *Router,
-        comptime UserData: type,
+        comptime UserData: ?type,
         comptime Params: type,
         comptime Output: type,
         spec: ToolSpec,
-        userdata: *UserData,
+        userdata: ?*anyopaque,
         comptime handler_fn: anytype,
     ) std.mem.Allocator.Error!void {
         const input_schema = comptime schema.generateRootSchema(Params);
@@ -294,27 +246,13 @@ pub const Router = struct {
 
         const Wrapper = struct {
             fn call(raw_ud: ?*anyopaque, ctx: *RequestContext, raw_args: ?std.json.Value) anyerror!protocol.ToolResult {
-                const ud_ptr = raw_ud orelse return error.MissingUserdata;
-                const ud: *UserData = @ptrCast(@alignCast(ud_ptr));
                 const decoded = try jsonrpc.decodeParams(Params, ctx.arena, raw_args);
-                const ret = try handler_fn(ud, ctx, decoded);
-                const RetT = @TypeOf(ret);
-                if (RetT == protocol.ToolResult) {
-                    return ret;
-                }
-                const json_text = try jsonrpc.stringifyAlloc(ctx.arena, ret);
-                const sc_val = try jsonrpc.parseValueBounded(ctx.arena, json_text, .{
-                    .max_depth = 32,
-                    .max_keys = 1024,
-                    .max_array_items = 65536,
-                    .max_bytes = 16 * 1024 * 1024,
-                });
-                const blocks = try ctx.arena.alloc(protocol.ContentBlock, 1);
-                blocks[0] = .{ .text = .{ .text = json_text } };
-                return .{
-                    .content = blocks,
-                    .structuredContent = sc_val,
-                };
+                const ret = if (UserData) |UD| blk: {
+                    const ud_ptr = raw_ud orelse return error.MissingUserdata;
+                    const ud: *UD = @ptrCast(@alignCast(ud_ptr));
+                    break :blk try handler_fn(ud, ctx, decoded);
+                } else try handler_fn(ctx, decoded);
+                return try wrapToolResult(ctx, ret);
             }
         };
 
@@ -330,6 +268,36 @@ pub const Router = struct {
             .userdata = userdata,
             .dispatch = Wrapper.call,
         });
+    }
+
+    /// Registers a typed tool handler whose input schema (and optional outputSchema) is
+    /// generated at comptime from `Params` and `Output`.
+    ///
+    /// `handler_fn` may have signature:
+    /// - `fn (*RequestContext, Params) anyerror!protocol.ToolResult`
+    /// - `fn (*RequestContext, Params) anyerror!Output` (when `Output != void`, auto-populates `structuredContent` + JSON text)
+    pub fn addTool(
+        self: *Router,
+        comptime Params: type,
+        comptime Output: type,
+        spec: ToolSpec,
+        comptime handler_fn: anytype,
+    ) std.mem.Allocator.Error!void {
+        return self.addToolInternal(null, Params, Output, spec, null, handler_fn);
+    }
+
+    /// Registers a typed tool handler with an explicit typed `userdata` pointer.
+    /// `handler_fn` has signature `fn (*UserData, *RequestContext, Params) anyerror!(ToolResult | Output)`.
+    pub fn addToolWithContext(
+        self: *Router,
+        comptime UserData: type,
+        comptime Params: type,
+        comptime Output: type,
+        spec: ToolSpec,
+        userdata: *UserData,
+        comptime handler_fn: anytype,
+    ) std.mem.Allocator.Error!void {
+        return self.addToolInternal(UserData, Params, Output, spec, userdata, handler_fn);
     }
 
     /// Registers a raw tool with pre-rendered JSON Schema strings.

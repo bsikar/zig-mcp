@@ -32,6 +32,23 @@ pub const DispatchOptions = struct {
     sink: ?router_mod.NotificationSink = null,
     /// When provided, overrides the server's shared lifecycle state (e.g. per-session HTTP).
     lifecycle_override: ?*std.atomic.Value(u8) = null,
+    /// When provided, overrides the server's shared minimum log level (e.g. per-session HTTP).
+    min_log_level_override: ?*std.atomic.Value(u8) = null,
+    /// When provided, receives the static negotiated protocol version on successful `initialize`.
+    negotiated_protocol_version: ?*[]const u8 = null,
+};
+
+fn sessionEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |sa| {
+        if (b) |sb| return std.mem.eql(u8, sa, sb);
+        return false;
+    }
+    return b == null;
+}
+
+const SubscriptionEntry = struct {
+    session_id: ?[]u8,
+    uri: []u8,
 };
 
 pub const Server = struct {
@@ -45,7 +62,7 @@ pub const Server = struct {
     cancel_registry: cancel_mod.CancelRegistry,
 
     sub_mutex: std.Io.Mutex = .init,
-    subscriptions: std.ArrayList([]u8) = .empty,
+    subscriptions: std.ArrayList(SubscriptionEntry) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, router: *router_mod.Router, config: ServerConfig) Server {
         return .{
@@ -59,8 +76,9 @@ pub const Server = struct {
 
     pub fn deinit(self: *Server) void {
         self.cancel_registry.deinit();
-        for (self.subscriptions.items) |uri| {
-            self.gpa.free(uri);
+        for (self.subscriptions.items) |entry| {
+            if (entry.session_id) |sid| self.gpa.free(sid);
+            self.gpa.free(entry.uri);
         }
         self.subscriptions.deinit(self.gpa);
     }
@@ -96,23 +114,55 @@ pub const Server = struct {
         return logLevelFromByte(self.min_log_level.load(.acquire));
     }
 
-    pub fn isSubscribed(self: *Server, uri: []const u8) bool {
+    pub fn isSubscribedForSession(self: *Server, session_id: ?[]const u8, uri: []const u8) bool {
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
-        for (self.subscriptions.items) |s| {
-            if (std.mem.eql(u8, s, uri)) return true;
+        for (self.subscriptions.items) |entry| {
+            if (sessionEql(entry.session_id, session_id) and std.mem.eql(u8, entry.uri, uri)) {
+                return true;
+            }
         }
         return false;
     }
 
-    /// Emits `notifications/resources/updated` to `sink` if `uri` is currently subscribed.
-    pub fn notifyResourceUpdated(self: *Server, uri: []const u8, sink: router_mod.NotificationSink) anyerror!bool {
-        if (!self.isSubscribed(uri)) return false;
+    pub fn isSubscribed(self: *Server, uri: []const u8) bool {
+        return self.isSubscribedForSession(null, uri);
+    }
+
+    /// Drops all resource subscriptions owned by `session_id`.
+    pub fn removeSessionSubscriptions(self: *Server, session_id: ?[]const u8) void {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        var i: usize = 0;
+        while (i < self.subscriptions.items.len) {
+            if (sessionEql(self.subscriptions.items[i].session_id, session_id)) {
+                const removed = self.subscriptions.swapRemove(i);
+                if (removed.session_id) |sid| self.gpa.free(sid);
+                self.gpa.free(removed.uri);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Emits `notifications/resources/updated` to `sink` if `(session_id, uri)` is currently subscribed.
+    pub fn notifyResourceUpdatedForSession(
+        self: *Server,
+        session_id: ?[]const u8,
+        uri: []const u8,
+        sink: router_mod.NotificationSink,
+    ) anyerror!bool {
+        if (!self.isSubscribedForSession(session_id, uri)) return false;
         const Payload = struct { uri: []const u8 };
         const raw = try jsonrpc.formatNotificationAlloc(self.gpa, "notifications/resources/updated", Payload{ .uri = uri });
         defer self.gpa.free(raw);
         try sink.send(raw);
         return true;
+    }
+
+    /// Emits `notifications/resources/updated` to `sink` if `uri` is currently subscribed (stdio/default session).
+    pub fn notifyResourceUpdated(self: *Server, uri: []const u8, sink: router_mod.NotificationSink) anyerror!bool {
+        return self.notifyResourceUpdatedForSession(null, uri, sink);
     }
 
     /// Triggers cancellation for an in-flight request scoped to `(session_id, id)`.
@@ -208,7 +258,7 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, req.method, "initialize")) {
-            return try self.handleInitialize(arena, req, state_ptr);
+            return try self.handleInitialize(arena, req, state_ptr, opts.negotiated_protocol_version);
         }
 
         if (self.config.require_initialized and current_state == .uninitialized) {
@@ -223,6 +273,7 @@ pub const Server = struct {
 
         const cancel_tok = try self.cancel_registry.register(self.io, opts.session_id, req.id);
         defer self.cancel_registry.unregisterToken(self.io, cancel_tok);
+        const log_level_ptr = opts.min_log_level_override orelse &self.min_log_level;
 
         var ctx = router_mod.RequestContext{
             .gpa = self.gpa,
@@ -234,7 +285,7 @@ pub const Server = struct {
             .principal = opts.principal,
             .session_id = opts.session_id,
             .sink = opts.sink,
-            .min_log_level = &self.min_log_level,
+            .min_log_level = log_level_ptr,
         };
 
         if (std.mem.eql(u8, req.method, "tools/list")) {
@@ -253,10 +304,10 @@ pub const Server = struct {
             return try self.handleResourcesRead(&ctx, req);
         }
         if (std.mem.eql(u8, req.method, "resources/subscribe")) {
-            return try self.handleResourcesSubscribe(req);
+            return try self.handleResourcesSubscribe(req, opts.session_id);
         }
         if (std.mem.eql(u8, req.method, "resources/unsubscribe")) {
-            return try self.handleResourcesUnsubscribe(req);
+            return try self.handleResourcesUnsubscribe(req, opts.session_id);
         }
         if (std.mem.eql(u8, req.method, "prompts/list")) {
             return try self.handlePromptsList(arena, req);
@@ -268,7 +319,7 @@ pub const Server = struct {
             return try self.handleCompletionComplete(&ctx, req);
         }
         if (std.mem.eql(u8, req.method, "logging/setLevel")) {
-            return try self.handleLoggingSetLevel(req);
+            return try self.handleLoggingSetLevel(req, log_level_ptr);
         }
 
         return try jsonrpc.formatErrorResponseAlloc(
@@ -285,6 +336,7 @@ pub const Server = struct {
         arena: std.mem.Allocator,
         req: jsonrpc.Request,
         state_ptr: *std.atomic.Value(u8),
+        negotiated_out: ?*[]const u8,
     ) std.mem.Allocator.Error![]u8 {
         const params = jsonrpc.decodeParams(protocol.InitializeParams, arena, req.params) catch {
             return try jsonrpc.formatErrorResponseAlloc(
@@ -296,10 +348,8 @@ pub const Server = struct {
             );
         };
 
-        const negotiated_version = if (protocol.isSupportedProtocolVersion(params.protocolVersion))
-            params.protocolVersion
-        else
-            protocol.PROTOCOL_VERSION;
+        const negotiated_version = protocol.negotiateProtocolVersion(params.protocolVersion);
+        if (negotiated_out) |out| out.* = negotiated_version;
 
         state_ptr.store(@backingInt(LifecycleState.initializing), .release);
 
@@ -523,7 +573,7 @@ pub const Server = struct {
         return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.RESOURCE_NOT_FOUND, "Resource not found", null);
     }
 
-    fn handleResourcesSubscribe(self: *Server, req: jsonrpc.Request) std.mem.Allocator.Error![]u8 {
+    fn handleResourcesSubscribe(self: *Server, req: jsonrpc.Request, session_id: ?[]const u8) std.mem.Allocator.Error![]u8 {
         const p = req.params orelse {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing uri", null);
         };
@@ -533,12 +583,16 @@ pub const Server = struct {
 
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
+        var session_count: usize = 0;
         for (self.subscriptions.items) |existing| {
-            if (std.mem.eql(u8, existing, uri_val.string)) {
-                return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, protocol.EmptyObject{});
+            if (sessionEql(existing.session_id, session_id)) {
+                if (std.mem.eql(u8, existing.uri, uri_val.string)) {
+                    return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, protocol.EmptyObject{});
+                }
+                session_count += 1;
             }
         }
-        if (self.subscriptions.items.len >= self.config.max_subscriptions) {
+        if (session_count >= self.config.max_subscriptions) {
             return try jsonrpc.formatErrorResponseAlloc(
                 self.gpa,
                 req.id,
@@ -547,13 +601,18 @@ pub const Server = struct {
                 null,
             );
         }
+        const owned_sid: ?[]u8 = if (session_id) |sid| try self.gpa.dupe(u8, sid) else null;
+        errdefer if (owned_sid) |sid| self.gpa.free(sid);
         const uri_copy = try self.gpa.dupe(u8, uri_val.string);
         errdefer self.gpa.free(uri_copy);
-        try self.subscriptions.append(self.gpa, uri_copy);
+        try self.subscriptions.append(self.gpa, .{
+            .session_id = owned_sid,
+            .uri = uri_copy,
+        });
         return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, protocol.EmptyObject{});
     }
 
-    fn handleResourcesUnsubscribe(self: *Server, req: jsonrpc.Request) std.mem.Allocator.Error![]u8 {
+    fn handleResourcesUnsubscribe(self: *Server, req: jsonrpc.Request, session_id: ?[]const u8) std.mem.Allocator.Error![]u8 {
         const p = req.params orelse {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing uri", null);
         };
@@ -565,9 +624,11 @@ pub const Server = struct {
         defer self.sub_mutex.unlock(self.io);
         var i: usize = 0;
         while (i < self.subscriptions.items.len) : (i += 1) {
-            if (std.mem.eql(u8, self.subscriptions.items[i], uri_val.string)) {
+            const entry = self.subscriptions.items[i];
+            if (sessionEql(entry.session_id, session_id) and std.mem.eql(u8, entry.uri, uri_val.string)) {
                 const removed = self.subscriptions.swapRemove(i);
-                self.gpa.free(removed);
+                if (removed.session_id) |sid| self.gpa.free(sid);
+                self.gpa.free(removed.uri);
                 break;
             }
         }
@@ -685,7 +746,11 @@ pub const Server = struct {
         return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, Result{ .completion = comp_result });
     }
 
-    fn handleLoggingSetLevel(self: *Server, req: jsonrpc.Request) std.mem.Allocator.Error![]u8 {
+    fn handleLoggingSetLevel(
+        self: *Server,
+        req: jsonrpc.Request,
+        log_level_ptr: *std.atomic.Value(u8),
+    ) std.mem.Allocator.Error![]u8 {
         const p = req.params orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing level", null);
         if (p != .object) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid params", null);
         const lvl_val = p.object.get("level") orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing level", null);
@@ -694,7 +759,7 @@ pub const Server = struct {
         const level = protocol.LogLevel.parse(lvl_val.string) orelse {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Unknown log level", null);
         };
-        self.min_log_level.store(@backingInt(level), .release);
+        log_level_ptr.store(@backingInt(level), .release);
         return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, protocol.EmptyObject{});
     }
 };

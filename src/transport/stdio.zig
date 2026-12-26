@@ -164,19 +164,19 @@ pub const StdioTransport = struct {
         }
     }
 
-    fn shouldRunAsync(raw_line: []const u8) bool {
-        return std.mem.indexOf(u8, raw_line, "\"tools/call\"") != null;
+    fn shouldRunAsync(self: *const StdioTransport, raw_line: []const u8) bool {
+        return jsonrpc.isRequestMethod(self.gpa, raw_line, "tools/call");
     }
 
-    /// Runs the blocking stdio server loop until EOF on `in_file`.
+    /// Runs the blocking stdio server loop until EOF on `in_file` or write failure on `out_file`.
     pub fn serve(self: *StdioTransport, server: *server_mod.Server) !void {
         self.queue = .init(&self.queue_buf);
 
-        const reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{self});
+        var reader_future = try self.io.concurrent(readerThreadMain, .{self});
         var workers: std.ArrayList(WorkerSlot) = .empty;
         defer {
             self.queue.close(self.io);
-            reader_thread.join();
+            reader_future.cancel(self.io);
             for (workers.items) |slot| {
                 slot.thread.join();
                 self.gpa.destroy(slot.done);
@@ -212,7 +212,7 @@ pub const StdioTransport = struct {
                     self.writeFrame(err_resp) catch break;
                 },
                 .line => |raw_line| {
-                    if (shouldRunAsync(raw_line) and workers.items.len < self.max_concurrent_tool_calls) {
+                    if (self.shouldRunAsync(raw_line) and workers.items.len < self.max_concurrent_tool_calls) {
                         var spawned = false;
                         if (workers.ensureUnusedCapacity(self.gpa, 1)) |_| {
                             if (self.gpa.create(std.atomic.Value(bool))) |done| {

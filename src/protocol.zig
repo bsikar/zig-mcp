@@ -1,9 +1,10 @@
 const std = @import("std");
 const jsonrpc = @import("jsonrpc.zig");
 
-pub const PROTOCOL_VERSION = "2025-06-18";
+pub const PROTOCOL_VERSION = "2025-11-25";
 
 pub const SUPPORTED_PROTOCOL_VERSIONS = [_][]const u8{
+    "2025-11-25",
     "2025-06-18",
     "2025-03-26",
     "2024-11-05",
@@ -16,13 +17,26 @@ pub fn isSupportedProtocolVersion(ver: []const u8) bool {
     return false;
 }
 
+/// Returns the matching static version string from `SUPPORTED_PROTOCOL_VERSIONS`,
+/// or `PROTOCOL_VERSION` if `ver` is not recognized.
+pub fn negotiateProtocolVersion(ver: []const u8) []const u8 {
+    for (SUPPORTED_PROTOCOL_VERSIONS) |v| {
+        if (std.mem.eql(u8, ver, v)) return v;
+    }
+    return PROTOCOL_VERSION;
+}
+
 pub const Implementation = struct {
     name: []const u8,
     version: []const u8,
     title: ?[]const u8 = null,
+
+    pub const mcp_meta = .{ .additional_properties = true };
 };
 
 pub const EmptyObject = struct {
+    pub const mcp_meta = .{ .additional_properties = true };
+
     pub fn jsonStringify(_: EmptyObject, jws: anytype) !void {
         try jws.beginObject();
         try jws.endObject();
@@ -51,15 +65,22 @@ pub const ServerCapabilities = struct {
 };
 
 pub const ClientCapabilities = struct {
-    roots: ?struct { listChanged: ?bool = null } = null,
+    roots: ?struct {
+        listChanged: ?bool = null,
+        pub const mcp_meta = .{ .additional_properties = true };
+    } = null,
     sampling: ?EmptyObject = null,
     elicitation: ?EmptyObject = null,
+
+    pub const mcp_meta = .{ .additional_properties = true };
 };
 
 pub const InitializeParams = struct {
     protocolVersion: []const u8,
     capabilities: ClientCapabilities = .{},
     clientInfo: Implementation,
+
+    pub const mcp_meta = .{ .additional_properties = true };
 };
 
 pub const InitializeResult = struct {
@@ -237,14 +258,8 @@ pub const ToolDefinition = struct {
 
 pub const ToolResult = struct {
     content: []const ContentBlock,
-    structuredContent: ?std.json.Value = null,
+    structuredContent: ?RawJson = null,
     isError: ?bool = null,
-
-    pub fn text(msg: []const u8) ToolResult {
-        // Note: callers should allocate slice in arena; helper below builds a 1-element slice.
-        _ = msg;
-        @compileError("Use ToolResult.textAlloc(arena, msg)");
-    }
 
     pub fn textAlloc(allocator: std.mem.Allocator, msg: []const u8) std.mem.Allocator.Error!ToolResult {
         const blocks = try allocator.alloc(ContentBlock, 1);
@@ -280,7 +295,7 @@ pub const ToolResult = struct {
         try jws.endArray();
         if (self.structuredContent) |sc| {
             try jws.objectField("structuredContent");
-            try jws.write(sc);
+            try sc.jsonStringify(jws);
         }
         if (self.isError) |is_err| {
             try jws.objectField("isError");
