@@ -187,10 +187,15 @@ pub const StdioTransport = struct {
 
     fn cancelReaderIo(self: *StdioTransport) void {
         if (comptime builtin.os.tag == .windows) {
+            const win = struct {
+                extern "kernel32" fn CancelIoEx(
+                    hFile: std.os.windows.HANDLE,
+                    lpOverlapped: ?*anyopaque,
+                ) callconv(.winapi) std.os.windows.BOOL;
+            };
             var spin: usize = 0;
             while (!self.reader_exited.load(.acquire) and spin < 200) : (spin += 1) {
-                var iosb: std.os.windows.IO_STATUS_BLOCK = undefined;
-                _ = std.os.windows.ntdll.NtCancelIoFileEx(self.in_file.handle, null, &iosb);
+                _ = win.CancelIoEx(self.in_file.handle, null);
                 self.io.sleep(.fromMilliseconds(1), .awake) catch {};
             }
         }

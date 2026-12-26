@@ -143,8 +143,10 @@ pub fn main(init: std.process.Init) !void {
 
     // Child must terminate cleanly even though c2_in is STILL open.
     const term2 = try child2.wait(io);
-    c2_in.close(io);
-    child2.stdin = null;
+    if (child2.stdin) |s| {
+        s.close(io);
+        child2.stdin = null;
+    }
     switch (term2) {
         .exited => |code| if (code != 0) return error.NonZeroChildExit,
         else => return error.AbnormalChildExit,

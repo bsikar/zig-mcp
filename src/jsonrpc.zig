@@ -736,6 +736,7 @@ fn decodeValueWithHint(
     if (T == void) {
         if (val == .null) return {};
         if (val == .object and val.object.count() == 0) return {};
+        if (val == .array and val.array.items.len == 0) return {};
         return error.InvalidParams;
     }
 
