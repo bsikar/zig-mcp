@@ -258,7 +258,11 @@ pub const Server = struct {
         }
 
         if (std.mem.eql(u8, req.method, "initialize")) {
-            return try self.handleInitialize(arena, req, state_ptr, opts.negotiated_protocol_version);
+            const init_res = try self.handleInitialize(arena, req, state_ptr);
+            if (opts.negotiated_protocol_version) |out| {
+                if (init_res.negotiated_version) |ver| out.* = ver;
+            }
+            return init_res.response;
         }
 
         if (self.config.require_initialized and current_state == .uninitialized) {
@@ -331,25 +335,30 @@ pub const Server = struct {
         );
     }
 
+    const InitializeResult = struct {
+        response: []u8,
+        negotiated_version: ?[]const u8 = null,
+    };
+
     fn handleInitialize(
         self: *Server,
         arena: std.mem.Allocator,
         req: jsonrpc.Request,
         state_ptr: *std.atomic.Value(u8),
-        negotiated_out: ?*[]const u8,
-    ) std.mem.Allocator.Error![]u8 {
+    ) std.mem.Allocator.Error!InitializeResult {
         const params = jsonrpc.decodeParams(protocol.InitializeParams, arena, req.params) catch {
-            return try jsonrpc.formatErrorResponseAlloc(
-                self.gpa,
-                req.id,
-                jsonrpc.ErrorCode.INVALID_PARAMS,
-                "Invalid initialize params",
-                null,
-            );
+            return .{
+                .response = try jsonrpc.formatErrorResponseAlloc(
+                    self.gpa,
+                    req.id,
+                    jsonrpc.ErrorCode.INVALID_PARAMS,
+                    "Invalid initialize params",
+                    null,
+                ),
+            };
         };
 
         const negotiated_version = protocol.negotiateProtocolVersion(params.protocolVersion);
-        if (negotiated_out) |out| out.* = negotiated_version;
 
         state_ptr.store(@backingInt(LifecycleState.initializing), .release);
 
@@ -359,7 +368,10 @@ pub const Server = struct {
             .serverInfo = self.config.info,
             .instructions = self.config.instructions,
         };
-        return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, result);
+        return .{
+            .response = try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, result),
+            .negotiated_version = negotiated_version,
+        };
     }
 
     fn extractCursor(params: ?std.json.Value) error{InvalidParams}!?[]const u8 {

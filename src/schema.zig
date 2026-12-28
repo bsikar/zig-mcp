@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const MAX_SCHEMA_DEPTH: usize = 8;
+pub const max_schema_depth: usize = 8;
 pub const DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema";
 
 /// Verifies `T.mcp_meta` at comptime:
@@ -188,8 +188,8 @@ fn fieldMetaHasKey(comptime Parent: type, comptime field_name: []const u8, compt
 
 fn generateSchemaInner(comptime T: type, comptime depth: usize, comptime include_dollar_schema: bool, comptime extra_kv: []const u8, comptime omit_int_bounds: struct { min: bool = false, max: bool = false }) []const u8 {
     comptime {
-        if (depth > MAX_SCHEMA_DEPTH) {
-            @compileError("zig-mcp: schema nesting depth exceeded MAX_SCHEMA_DEPTH (" ++ std.fmt.comptimePrint("{d}", .{MAX_SCHEMA_DEPTH}) ++ ") for type " ++ @typeName(T));
+        if (depth > max_schema_depth) {
+            @compileError("zig-mcp: schema nesting depth exceeded max_schema_depth (" ++ std.fmt.comptimePrint("{d}", .{max_schema_depth}) ++ ") for type " ++ @typeName(T));
         }
 
         const dollar_prefix = if (include_dollar_schema)
