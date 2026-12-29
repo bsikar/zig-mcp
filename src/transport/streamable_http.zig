@@ -3,326 +3,21 @@ const jsonrpc = @import("../jsonrpc.zig");
 const protocol = @import("../protocol.zig");
 const router_mod = @import("../router.zig");
 const server_mod = @import("../server.zig");
+const thread_reaper = @import("thread_reaper.zig");
+const session_mod = @import("streamable_http/session.zig");
+const security = @import("streamable_http/security.zig");
 
-pub const AuthResult = union(enum) {
-    ok: []const u8,
-    unauthorized: []const u8,
-    forbidden: []const u8,
-};
+const ThreadReaper = thread_reaper.ThreadReaper;
+const SseEvent = session_mod.SseEvent;
+const ExtractedHeaders = security.ExtractedHeaders;
 
-pub const AuthCallback = struct {
-    userdata: ?*anyopaque = null,
-    verify_fn: *const fn (
-        userdata: ?*anyopaque,
-        authorization_header: ?[]const u8,
-    ) AuthResult,
-};
-
-pub const StreamableHttpConfig = struct {
-    listen_address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) },
-    endpoint_path: []const u8 = "/mcp",
-    max_body_bytes: usize = 256 * 1024,
-    /// When null, defaults to exact loopback origins (`http://127.0.0.1[:port]`,
-    /// `http://localhost[:port]`, `http://[::1][:port]`).
-    allowed_origins: ?[]const []const u8 = null,
-    /// When null, defaults to exact loopback hosts (`127.0.0.1[:port]`,
-    /// `localhost[:port]`, `[::1][:port]`).
-    allowed_hosts: ?[]const []const u8 = null,
-    /// Mandatory for any non-loopback `listen_address`.
-    auth_callback: ?AuthCallback = null,
-    /// Bounded ring buffer capacity per session for `Last-Event-ID` SSE resumption.
-    sse_ring_capacity: usize = 256,
-    /// Maximum concurrent active HTTP sessions (prevents unbounded session-creation DoS).
-    max_sessions: usize = 256,
-    /// Maximum concurrent TCP connection handler threads.
-    max_connections: usize = 128,
-    /// If true, forces SSE streaming on POST requests when client sends `Accept: text/event-stream`.
-    prefer_sse_when_accepted: bool = false,
-    /// Periodic SSE keepalive interval in milliseconds for detecting silent client disconnects (0 uses 15s).
-    sse_keepalive_ms: u64 = 15_000,
-    /// Idle session TTL in milliseconds; expired sessions are evicted automatically (0 disables TTL).
-    session_ttl_ms: u64 = 30 * 60 * 1000,
-    /// When true and `max_sessions` is full of non-expired sessions, evict the least-recently-used idle session.
-    evict_lru_on_full: bool = false,
-};
-
-pub const InitError = error{
-    AuthRequiredForNonLoopback,
-} || std.Io.net.IpAddress.ListenError || std.mem.Allocator.Error;
-
-/// Returns true iff `addr` is a loopback address (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`).
-pub fn isLoopbackAddress(addr: std.Io.net.IpAddress) bool {
-    return switch (addr) {
-        .ip4 => |v4| v4.bytes[0] == 127,
-        .ip6 => |v6| blk: {
-            const loopback6 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-            if (std.mem.eql(u8, &v6.bytes, &loopback6)) break :blk true;
-            // IPv4-mapped IPv6 ::ffff:127.x.x.x
-            const v4_prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-            if (std.mem.eql(u8, v6.bytes[0..12], &v4_prefix) and v6.bytes[12] == 127) break :blk true;
-            break :blk false;
-        },
-    };
-}
-
-const SseEvent = struct {
-    id: u64,
-    data: []u8,
-};
-
-fn nowMs(io: std.Io) i64 {
-    return @intCast(@divFloor(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
-}
-
-pub const Session = struct {
-    id: [64]u8,
-    principal: []u8,
-    protocol_version: []const u8 = protocol.PROTOCOL_VERSION,
-    ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
-    lifecycle: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(server_mod.LifecycleState.uninitialized)),
-    min_log_level: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(protocol.LogLevel.info)),
-    last_active_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
-    closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    mutex: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
-    next_event_id: u64 = 1,
-    events: std.ArrayList(SseEvent) = .empty,
-    ring_capacity: usize,
-
-    fn touch(self: *Session, io: std.Io) void {
-        self.last_active_ms.store(nowMs(io), .release);
-    }
-
-    fn retain(self: *Session) void {
-        _ = self.ref_count.fetchAdd(1, .acq_rel);
-    }
-
-    fn release(self: *Session, gpa: std.mem.Allocator) void {
-        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
-            self.deinit(gpa);
-        }
-    }
-
-    fn deinit(self: *Session, gpa: std.mem.Allocator) void {
-        gpa.free(self.principal);
-        for (self.events.items) |ev| gpa.free(ev.data);
-        self.events.deinit(gpa);
-        gpa.destroy(self);
-    }
-
-    pub fn pushEvent(self: *Session, gpa: std.mem.Allocator, io: std.Io, raw_json: []const u8) std.mem.Allocator.Error!u64 {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-
-        const eid = self.next_event_id;
-        self.next_event_id +|= 1;
-
-        if (self.ring_capacity == 0) {
-            self.cond.broadcast(io);
-            return eid;
-        }
-        const copy = try gpa.dupe(u8, raw_json);
-        errdefer gpa.free(copy);
-
-        if (self.events.items.len >= self.ring_capacity) {
-            const oldest = self.events.orderedRemove(0);
-            gpa.free(oldest.data);
-        }
-        try self.events.append(gpa, .{ .id = eid, .data = copy });
-        self.cond.broadcast(io);
-        return eid;
-    }
-
-    fn close(self: *Session, io: std.Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.closed.store(true, .release);
-        self.cond.broadcast(io);
-    }
-};
-
-fn generateSessionId(io: std.Io) ![64]u8 {
-    var entropy: [32]u8 = undefined;
-    try io.randomSecure(&entropy);
-    return std.fmt.bytesToHex(entropy, .lower);
-}
-
-fn decodePercentKey(raw: []const u8, out: *[32]u8) ?[]const u8 {
-    var wi: usize = 0;
-    var ri: usize = 0;
-    while (ri < raw.len) {
-        if (wi >= out.len) return null;
-        if (raw[ri] == '%' and ri + 2 < raw.len) {
-            const hi = std.fmt.charToDigit(raw[ri + 1], 16) catch return null;
-            const lo = std.fmt.charToDigit(raw[ri + 2], 16) catch return null;
-            out[wi] = (hi << 4) | lo;
-            wi += 1;
-            ri += 3;
-        } else {
-            out[wi] = raw[ri];
-            wi += 1;
-            ri += 1;
-        }
-    }
-    return out[0..wi];
-}
-
-fn hasQueryTokenParam(target: []const u8) bool {
-    const qmark = std.mem.indexOfScalar(u8, target, '?') orelse return false;
-    const raw_query = target[qmark + 1 ..];
-    const query = if (std.mem.indexOfScalar(u8, raw_query, '#')) |hash| raw_query[0..hash] else raw_query;
-    var it = std.mem.splitScalar(u8, query, '&');
-    var decoded_buf: [32]u8 = undefined;
-    while (it.next()) |pair| {
-        const key_raw = if (std.mem.indexOfScalar(u8, pair, '=')) |eq| pair[0..eq] else pair;
-        const key = decodePercentKey(key_raw, &decoded_buf) orelse key_raw;
-        if (std.ascii.eqlIgnoreCase(key, "token") or std.ascii.eqlIgnoreCase(key, "access_token")) return true;
-    }
-    return false;
-}
-
-fn stripQuery(target: []const u8) []const u8 {
-    if (std.mem.indexOfAny(u8, target, "?#")) |idx| {
-        return target[0..idx];
-    }
-    return target;
-}
-
-fn isStrictDecimalPort(port: []const u8) bool {
-    if (port.len == 0 or port.len > 5) return false;
-    for (port) |c| {
-        if (!std.ascii.isDigit(c)) return false;
-    }
-    const parsed = std.fmt.parseInt(u16, port, 10) catch return false;
-    return parsed > 0;
-}
-
-fn isJsonContentType(ct: []const u8) bool {
-    const media = if (std.mem.indexOfScalar(u8, ct, ';')) |semi| ct[0..semi] else ct;
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, media, " \t"), "application/json");
-}
-
-fn isDefaultAllowedHost(host: []const u8) bool {
-    // Strip optional port from host (handling bracketed IPv6 [::1]:port).
-    var host_only = host;
-    if (host.len == 0) return false;
-    if (host[0] == '[') {
-        const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
-        host_only = host[0 .. end + 1];
-        if (end + 1 < host.len) {
-            if (host[end + 1] != ':') return false;
-            if (!isStrictDecimalPort(host[end + 2 ..])) return false;
-        }
-    } else if (std.mem.indexOfScalar(u8, host, ':')) |colon| {
-        host_only = host[0..colon];
-        if (!isStrictDecimalPort(host[colon + 1 ..])) return false;
-    }
-    return std.ascii.eqlIgnoreCase(host_only, "127.0.0.1") or
-        std.ascii.eqlIgnoreCase(host_only, "localhost") or
-        std.ascii.eqlIgnoreCase(host_only, "[::1]");
-}
-
-pub fn writeSseEvent(writer: anytype, id: u64, data: []const u8) !void {
-    try writer.print("id: {d}\n", .{id});
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i < data.len) : (i += 1) {
-        const b = data[i];
-        if (b == '\n' or b == '\r') {
-            try writer.print("data: {s}\n", .{data[start..i]});
-            if (b == '\r' and i + 1 < data.len and data[i + 1] == '\n') {
-                i += 1;
-            }
-            start = i + 1;
-        }
-    }
-    try writer.print("data: {s}\n\n", .{data[start..]});
-}
-
-fn isDefaultAllowedOrigin(origin: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(origin, "null")) return false;
-    const prefix = if (std.mem.startsWith(u8, origin, "http://"))
-        origin["http://".len..]
-    else if (std.mem.startsWith(u8, origin, "https://"))
-        origin["https://".len..]
-    else
-        return false;
-    // Reject any path/userinfo/whitespace inside Origin.
-    if (std.mem.indexOfAny(u8, prefix, "/?#@ \t\r\n") != null) return false;
-    return isDefaultAllowedHost(prefix);
-}
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
-fn acceptContains(accept: ?[]const u8, needle: []const u8) bool {
-    const a = accept orelse return false;
-    return containsIgnoreCase(a, needle);
-}
-
-const ExtractedHeaders = struct {
-    target: []const u8,
-    method: std.http.Method,
-    version: std.http.Version,
-    host: ?[]const u8 = null,
-    duplicate_host: bool = false,
-    origin: ?[]const u8 = null,
-    duplicate_origin: bool = false,
-    cross_site_fetch: bool = false,
-    authorization: ?[]const u8 = null,
-    duplicate_authorization: bool = false,
-    accept: ?[]const u8 = null,
-    content_type: ?[]const u8 = null,
-    session_id: ?[]const u8 = null,
-    duplicate_session_id: bool = false,
-    protocol_version: ?[]const u8 = null,
-    duplicate_protocol_version: bool = false,
-    last_event_id: ?[]const u8 = null,
-    duplicate_last_event_id: bool = false,
-};
-
-fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.Request) std.mem.Allocator.Error!ExtractedHeaders {
-    var h: ExtractedHeaders = .{
-        .target = try arena.dupe(u8, request.head.target),
-        .method = request.head.method,
-        .version = request.head.version,
-        .content_type = if (request.head.content_type) |ct| try arena.dupe(u8, ct) else null,
-    };
-    var it = request.iterateHeaders();
-    while (it.next()) |hdr| {
-        if (std.ascii.eqlIgnoreCase(hdr.name, "host")) {
-            if (h.host != null) h.duplicate_host = true else h.host = try arena.dupe(u8, hdr.value);
-        } else if (std.ascii.eqlIgnoreCase(hdr.name, "origin")) {
-            if (h.origin != null) h.duplicate_origin = true else h.origin = try arena.dupe(u8, hdr.value);
-        } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-fetch-site")) {
-            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, hdr.value, " \t"), "cross-site")) {
-                h.cross_site_fetch = true;
-            }
-        } else if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
-            if (h.authorization != null) h.duplicate_authorization = true else h.authorization = try arena.dupe(u8, hdr.value);
-        } else if (std.ascii.eqlIgnoreCase(hdr.name, "accept")) {
-            if (h.accept) |prev| {
-                h.accept = try std.fmt.allocPrint(arena, "{s}, {s}", .{ prev, hdr.value });
-            } else {
-                h.accept = try arena.dupe(u8, hdr.value);
-            }
-        } else if (std.ascii.eqlIgnoreCase(hdr.name, "mcp-session-id")) {
-            if (h.session_id != null) h.duplicate_session_id = true else h.session_id = try arena.dupe(u8, hdr.value);
-        } else if (std.ascii.eqlIgnoreCase(hdr.name, "mcp-protocol-version")) {
-            if (h.protocol_version != null) h.duplicate_protocol_version = true else h.protocol_version = try arena.dupe(u8, hdr.value);
-        } else if (std.ascii.eqlIgnoreCase(hdr.name, "last-event-id")) {
-            if (h.last_event_id != null) h.duplicate_last_event_id = true else h.last_event_id = try arena.dupe(u8, hdr.value);
-        }
-    }
-    return h;
-}
+pub const AuthResult = security.AuthResult;
+pub const AuthCallback = security.AuthCallback;
+pub const StreamableHttpConfig = security.StreamableHttpConfig;
+pub const InitError = security.InitError;
+pub const isLoopbackAddress = security.isLoopbackAddress;
+pub const Session = session_mod.Session;
+pub const writeSseEvent = session_mod.writeSseEvent;
 
 /// MCP `2025-11-25` Streamable HTTP transport serving `/mcp` (`POST`, `GET` SSE + `Last-Event-ID`, `DELETE`).
 pub const StreamableHttpServer = struct {
@@ -440,68 +135,38 @@ pub const StreamableHttpServer = struct {
         return error.SessionNotFound;
     }
 
-    const ConnSlot = struct {
-        thread: std.Thread,
-        done: *std.atomic.Value(bool),
-    };
-
-    fn reapFinishedConnections(self: *StreamableHttpServer, conns: *std.ArrayList(ConnSlot)) void {
-        var i: usize = 0;
-        while (i < conns.items.len) {
-            if (conns.items[i].done.load(.acquire)) {
-                const slot = conns.swapRemove(i);
-                slot.thread.join();
-                self.gpa.destroy(slot.done);
-                _ = self.reaped_connections.fetchAdd(1, .monotonic);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
     /// Accepts and handles connections until `stop()` is called, reclaiming finished
     /// connection threads on each loop iteration so long-running servers never leak OS threads.
     pub fn serve(self: *StreamableHttpServer) !void {
-        var conns: std.ArrayList(ConnSlot) = .empty;
-        defer {
-            for (conns.items) |slot| {
-                slot.thread.join();
-                self.gpa.destroy(slot.done);
-            }
-            conns.deinit(self.gpa);
-        }
+        var conns = ThreadReaper.init(self.gpa, &self.reaped_connections);
+        defer conns.deinit();
 
         while (!self.stopping.load(.acquire)) {
-            self.reapFinishedConnections(&conns);
+            conns.reapFinished();
             const ns = &(self.net_server orelse break);
             const stream = ns.accept(self.io) catch {
                 if (self.stopping.load(.acquire)) break;
                 continue;
             };
-            self.reapFinishedConnections(&conns);
+            conns.reapFinished();
             if (self.stopping.load(.acquire)) {
                 stream.close(self.io);
                 break;
             }
-            if (self.config.max_connections > 0 and conns.items.len >= self.config.max_connections) {
+            if (self.config.max_connections > 0 and conns.activeCount() >= self.config.max_connections) {
                 stream.close(self.io);
                 continue;
             }
-            const done = self.gpa.create(std.atomic.Value(bool)) catch {
+            const done = conns.prepare() catch {
                 stream.close(self.io);
                 continue;
             };
-            done.* = std.atomic.Value(bool).init(false);
             const t = std.Thread.spawn(.{}, handleConnectionThread, .{ self, stream, done }) catch {
-                self.gpa.destroy(done);
+                conns.abort(done);
                 stream.close(self.io);
                 continue;
             };
-            conns.append(self.gpa, .{ .thread = t, .done = done }) catch {
-                t.join();
-                self.gpa.destroy(done);
-                continue;
-            };
+            conns.commit(t, done);
         }
     }
 
@@ -524,43 +189,6 @@ pub const StreamableHttpServer = struct {
         }
     }
 
-    fn validateHost(self: *const StreamableHttpServer, host_opt: ?[]const u8, version: std.http.Version) enum { ok, missing, forbidden } {
-        const host = host_opt orelse {
-            return if (version == .@"HTTP/1.1") .missing else .ok;
-        };
-        if (self.config.allowed_hosts) |allowed| {
-            for (allowed) |a| {
-                if (std.ascii.eqlIgnoreCase(host, a)) return .ok;
-            }
-            return .forbidden;
-        }
-        return if (isDefaultAllowedHost(host)) .ok else .forbidden;
-    }
-
-    fn validateOrigin(self: *const StreamableHttpServer, origin_opt: ?[]const u8) bool {
-        const origin = origin_opt orelse return true;
-        if (std.ascii.eqlIgnoreCase(origin, "null")) return false;
-        if (self.config.allowed_origins) |allowed| {
-            for (allowed) |a| {
-                if (std.ascii.eqlIgnoreCase(origin, a)) return true;
-            }
-            return false;
-        }
-        return isDefaultAllowedOrigin(origin);
-    }
-
-    fn findSessionLocked(self: *StreamableHttpServer, sid: []const u8) ?*Session {
-        if (sid.len != 64) return null;
-        var candidate: [64]u8 = undefined;
-        @memcpy(&candidate, sid);
-        for (self.sessions.items) |s| {
-            if (std.crypto.timing_safe.eql([64]u8, s.id, candidate)) {
-                return s;
-            }
-        }
-        return null;
-    }
-
     fn isSessionExpired(self: *const StreamableHttpServer, s: *const Session, now_ms: i64) bool {
         if (self.config.session_ttl_ms == 0) return false;
         const last = s.last_active_ms.load(.acquire);
@@ -580,7 +208,7 @@ pub const StreamableHttpServer = struct {
         if (sid.len != 64) return null;
         var candidate: [64]u8 = undefined;
         @memcpy(&candidate, sid);
-        const now_ms = nowMs(self.io);
+        const now_ms = session_mod.nowMs(self.io);
 
         var expired: ?*Session = null;
         defer if (expired) |old| self.teardownSession(old, "session expired");
@@ -607,8 +235,8 @@ pub const StreamableHttpServer = struct {
         protocol_version: []const u8,
         initial_lifecycle: server_mod.LifecycleState,
     ) !*Session {
-        const sid = try generateSessionId(self.io);
-        const now_ms = nowMs(self.io);
+        const sid = try session_mod.generateSessionId(self.io);
+        const now_ms = session_mod.nowMs(self.io);
         const s = try self.gpa.create(Session);
         errdefer self.gpa.destroy(s);
         const owned_principal = try self.gpa.dupe(u8, principal);
@@ -641,7 +269,7 @@ pub const StreamableHttpServer = struct {
                     if (self.isSessionExpired(self.sessions.items[i], now_ms)) {
                         const old = self.sessions.swapRemove(i);
                         evicted.append(self.gpa, old) catch {
-                            self.sessions.append(self.gpa, old) catch {};
+                            self.sessions.appendAssumeCapacity(old);
                             break;
                         };
                     } else {
@@ -667,7 +295,7 @@ pub const StreamableHttpServer = struct {
                     if (lru_idx) |idx| {
                         const old = self.sessions.swapRemove(idx);
                         evicted.append(self.gpa, old) catch {
-                            self.sessions.append(self.gpa, old) catch {};
+                            self.sessions.appendAssumeCapacity(old);
                             return error.MaxSessionsReached;
                         };
                     } else {
@@ -729,15 +357,15 @@ pub const StreamableHttpServer = struct {
         defer req_arena.deinit();
         const arena = req_arena.allocator();
 
-        const hdrs = try extractHeaders(arena, request);
+        const hdrs = try security.extractHeaders(arena, request);
 
         // 1. Reject `?token=` query strings immediately.
-        if (hasQueryTokenParam(hdrs.target)) {
+        if (security.hasQueryTokenParam(hdrs.target)) {
             return try sendSimple(request, .bad_request, "{\"error\":\"token query parameter forbidden; use Authorization header\"}");
         }
 
         // 2. Endpoint path check.
-        const path = stripQuery(hdrs.target);
+        const path = security.stripQuery(hdrs.target);
         if (!std.mem.eql(u8, path, self.config.endpoint_path)) {
             return try sendSimple(request, .not_found, "{\"error\":\"not found\"}");
         }
@@ -749,14 +377,14 @@ pub const StreamableHttpServer = struct {
         if (hdrs.duplicate_origin) {
             return try sendSimple(request, .forbidden, "{\"error\":\"duplicate Origin header\"}");
         }
-        switch (self.validateHost(hdrs.host, hdrs.version)) {
+        switch (security.validateHost(&self.config, hdrs.host, hdrs.version)) {
             .ok => {},
             .missing => return try sendSimple(request, .bad_request, "{\"error\":\"missing Host header\"}"),
             .forbidden => return try sendSimple(request, .misdirected_request, "{\"error\":\"invalid Host header\"}"),
         }
 
         // 4. Strict Origin validation (always rejects Origin: null).
-        if (!self.validateOrigin(hdrs.origin)) {
+        if (!security.validateOrigin(&self.config, hdrs.origin)) {
             return try sendSimple(request, .forbidden, "{\"error\":\"invalid Origin header\"}");
         }
 
@@ -821,7 +449,7 @@ pub const StreamableHttpServer = struct {
         principal: []const u8,
     ) !bool {
         if (hdrs.content_type) |ct| {
-            if (!isJsonContentType(ct)) {
+            if (!security.isJsonContentType(ct)) {
                 return try sendSimple(request, .unsupported_media_type, "{\"error\":\"expected application/json\"}");
             }
         }
@@ -854,71 +482,8 @@ pub const StreamableHttpServer = struct {
             .request => |r| std.mem.eql(u8, r.method, "initialize"),
             else => false,
         };
-
         if (is_initialize) {
-            var temp_lifecycle = std.atomic.Value(u8).init(@backingInt(server_mod.LifecycleState.uninitialized));
-            var negotiated_version: []const u8 = protocol.PROTOCOL_VERSION;
-            const maybe_resp = try self.mcp_server.handleMessage(body, .{
-                .principal = principal,
-                .lifecycle_override = &temp_lifecycle,
-                .negotiated_protocol_version = &negotiated_version,
-            });
-            const resp = maybe_resp orelse {
-                return try sendSimple(request, .bad_request, "{\"error\":\"initialize produced no response\"}");
-            };
-            defer self.gpa.free(resp);
-
-            // Only register a session if initialize succeeded.
-            if (temp_lifecycle.load(.acquire) != @backingInt(server_mod.LifecycleState.initializing)) {
-                try request.respond(resp, .{
-                    .status = .ok,
-                    .keep_alive = false,
-                    .extra_headers = &.{
-                        .{ .name = "content-type", .value = "application/json" },
-                    },
-                });
-                return false;
-            }
-
-            const session = self.createSession(principal, negotiated_version, .initializing) catch |err| switch (err) {
-                error.MaxSessionsReached => return try sendSimple(request, .service_unavailable, "{\"error\":\"maximum sessions reached\"}"),
-                else => return err,
-            };
-            defer session.release(self.gpa);
-
-            const sid_slice: []const u8 = &session.id;
-            const wants_sse = acceptContains(hdrs.accept, "text/event-stream") and self.config.prefer_sse_when_accepted;
-            if (wants_sse) {
-                var stream_buf: [4096]u8 = undefined;
-                var bw = try request.respondStreaming(&stream_buf, .{
-                    .respond_options = .{
-                        .status = .ok,
-                        .keep_alive = false,
-                        .extra_headers = &.{
-                            .{ .name = "content-type", .value = "text/event-stream" },
-                            .{ .name = "cache-control", .value = "no-cache" },
-                            .{ .name = "x-accel-buffering", .value = "no" },
-                            .{ .name = "mcp-session-id", .value = sid_slice },
-                            .{ .name = "mcp-protocol-version", .value = session.protocol_version },
-                        },
-                    },
-                });
-                try writeSseEvent(&bw.writer, 1, resp);
-                try bw.writer.flush();
-                try bw.end();
-                return false;
-            }
-
-            try request.respond(resp, .{
-                .status = .ok,
-                .keep_alive = false,
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "application/json" },
-                    .{ .name = "mcp-session-id", .value = sid_slice },
-                    .{ .name = "mcp-protocol-version", .value = session.protocol_version },
-                },
-            });
-            return false;
+            return try self.handlePostInitialize(request, hdrs, principal, body);
         }
 
         const sid_hdr = hdrs.session_id orelse {
@@ -932,6 +497,96 @@ pub const StreamableHttpServer = struct {
             return try sendSimple(request, .forbidden, "{\"error\":\"session bound to a different principal\"}");
         }
 
+        return try self.handlePostSessionMessage(request, hdrs, principal, session, body, parsed_msg);
+    }
+
+    fn handlePostInitialize(
+        self: *StreamableHttpServer,
+        request: *std.http.Server.Request,
+        hdrs: ExtractedHeaders,
+        principal: []const u8,
+        body: []const u8,
+    ) !bool {
+        var temp_lifecycle = std.atomic.Value(u8).init(@backingInt(server_mod.LifecycleState.uninitialized));
+        var negotiated_version: []const u8 = protocol.PROTOCOL_VERSION;
+        const maybe_resp = try self.mcp_server.handleMessage(body, .{
+            .principal = principal,
+            .lifecycle_override = &temp_lifecycle,
+            .negotiated_protocol_version = &negotiated_version,
+        });
+        const resp = maybe_resp orelse {
+            return try sendSimple(request, .bad_request, "{\"error\":\"initialize produced no response\"}");
+        };
+        defer self.gpa.free(resp);
+
+        // Only register a session if initialize succeeded.
+        if (temp_lifecycle.load(.acquire) != @backingInt(server_mod.LifecycleState.initializing)) {
+            try request.respond(resp, .{
+                .status = .ok,
+                .keep_alive = false,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                },
+            });
+            return false;
+        }
+
+        const session = self.createSession(principal, negotiated_version, .initializing) catch |err| switch (err) {
+            error.MaxSessionsReached => return try sendSimple(request, .service_unavailable, "{\"error\":\"maximum sessions reached\"}"),
+            else => return err,
+        };
+        defer session.release(self.gpa);
+
+        const sid_slice: []const u8 = &session.id;
+        const wants_sse = security.acceptContains(hdrs.accept, "text/event-stream") and self.config.prefer_sse_when_accepted;
+        if (wants_sse) {
+            var stream_buf: [4096]u8 = undefined;
+            var bw = try request.respondStreaming(&stream_buf, .{
+                .respond_options = .{
+                    .status = .ok,
+                    .keep_alive = false,
+                    .extra_headers = &.{
+                        .{ .name = "content-type", .value = "text/event-stream" },
+                        .{ .name = "cache-control", .value = "no-cache" },
+                        .{ .name = "x-accel-buffering", .value = "no" },
+                        .{ .name = "mcp-session-id", .value = sid_slice },
+                        .{ .name = "mcp-protocol-version", .value = session.protocol_version },
+                    },
+                },
+            });
+            var stream_ended = false;
+            errdefer if (!stream_ended) {
+                bw.writer.flush() catch {};
+                bw.end() catch {};
+            };
+            try writeSseEvent(&bw.writer, 1, resp);
+            try bw.writer.flush();
+            stream_ended = true;
+            try bw.end();
+            return false;
+        }
+
+        try request.respond(resp, .{
+            .status = .ok,
+            .keep_alive = false,
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+                .{ .name = "mcp-session-id", .value = sid_slice },
+                .{ .name = "mcp-protocol-version", .value = session.protocol_version },
+            },
+        });
+        return false;
+    }
+
+    fn handlePostSessionMessage(
+        self: *StreamableHttpServer,
+        request: *std.http.Server.Request,
+        hdrs: ExtractedHeaders,
+        principal: []const u8,
+        session: *Session,
+        body: []const u8,
+        parsed_msg: jsonrpc.Message,
+    ) !bool {
         const sid_slice: []const u8 = &session.id;
 
         switch (parsed_msg) {
@@ -953,75 +608,101 @@ pub const StreamableHttpServer = struct {
                 return false;
             },
             .request => |req_msg| {
-                const wants_sse = acceptContains(hdrs.accept, "text/event-stream") and
+                const wants_sse = security.acceptContains(hdrs.accept, "text/event-stream") and
                     (protocol.extractProgressToken(req_msg.params) != null or self.config.prefer_sse_when_accepted);
-
                 if (wants_sse) {
-                    var stream_buf: [4096]u8 = undefined;
-                    var bw = try request.respondStreaming(&stream_buf, .{
-                        .respond_options = .{
-                            .status = .ok,
-                            .keep_alive = false,
-                            .extra_headers = &.{
-                                .{ .name = "content-type", .value = "text/event-stream" },
-                                .{ .name = "cache-control", .value = "no-cache" },
-                                .{ .name = "x-accel-buffering", .value = "no" },
-                                .{ .name = "mcp-session-id", .value = sid_slice },
-                                .{ .name = "mcp-protocol-version", .value = session.protocol_version },
-                            },
-                        },
-                    });
-
-                    var sse_sink = PostSseSink{ .bw = &bw };
-
-                    const maybe_resp = try self.mcp_server.handleMessage(body, .{
-                        .principal = principal,
-                        .session_id = sid_slice,
-                        .sink = .{ .ctx = &sse_sink, .send_fn = PostSseSink.send },
-                        .lifecycle_override = &session.lifecycle,
-                        .min_log_level_override = &session.min_log_level,
-                    });
-                    if (maybe_resp) |resp| {
-                        defer self.gpa.free(resp);
-                        const eid = sse_sink.next_event_id;
-                        sse_sink.next_event_id +|= 1;
-                        try writeSseEvent(&bw.writer, eid, resp);
-                        try bw.writer.flush();
-                    }
-                    try bw.end();
-                    return false;
+                    return try self.handlePostSseRequest(request, principal, session, body);
                 }
-
-                const maybe_resp = try self.mcp_server.handleMessage(body, .{
-                    .principal = principal,
-                    .session_id = sid_slice,
-                    .lifecycle_override = &session.lifecycle,
-                    .min_log_level_override = &session.min_log_level,
-                });
-                if (maybe_resp) |resp| {
-                    defer self.gpa.free(resp);
-                    try request.respond(resp, .{
-                        .status = .ok,
-                        .keep_alive = false,
-                        .extra_headers = &.{
-                            .{ .name = "content-type", .value = "application/json" },
-                            .{ .name = "mcp-session-id", .value = sid_slice },
-                            .{ .name = "mcp-protocol-version", .value = session.protocol_version },
-                        },
-                    });
-                } else {
-                    try request.respond("", .{
-                        .status = .accepted,
-                        .keep_alive = false,
-                        .extra_headers = &.{
-                            .{ .name = "mcp-session-id", .value = sid_slice },
-                            .{ .name = "mcp-protocol-version", .value = session.protocol_version },
-                        },
-                    });
-                }
-                return false;
+                return try self.handlePostJsonRequest(request, principal, session, body);
             },
         }
+    }
+
+    fn handlePostSseRequest(
+        self: *StreamableHttpServer,
+        request: *std.http.Server.Request,
+        principal: []const u8,
+        session: *Session,
+        body: []const u8,
+    ) !bool {
+        const sid_slice: []const u8 = &session.id;
+        var stream_buf: [4096]u8 = undefined;
+        var bw = try request.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .keep_alive = false,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "text/event-stream" },
+                    .{ .name = "cache-control", .value = "no-cache" },
+                    .{ .name = "x-accel-buffering", .value = "no" },
+                    .{ .name = "mcp-session-id", .value = sid_slice },
+                    .{ .name = "mcp-protocol-version", .value = session.protocol_version },
+                },
+            },
+        });
+        var stream_ended = false;
+        errdefer if (!stream_ended) {
+            bw.writer.flush() catch {};
+            bw.end() catch {};
+        };
+
+        var sse_sink = PostSseSink{ .bw = &bw };
+
+        const maybe_resp = try self.mcp_server.handleMessage(body, .{
+            .principal = principal,
+            .session_id = sid_slice,
+            .sink = .{ .ctx = &sse_sink, .send_fn = PostSseSink.send },
+            .lifecycle_override = &session.lifecycle,
+            .min_log_level_override = &session.min_log_level,
+        });
+        if (maybe_resp) |resp| {
+            defer self.gpa.free(resp);
+            const eid = sse_sink.next_event_id;
+            sse_sink.next_event_id +|= 1;
+            try writeSseEvent(&bw.writer, eid, resp);
+            try bw.writer.flush();
+        }
+        stream_ended = true;
+        try bw.end();
+        return false;
+    }
+
+    fn handlePostJsonRequest(
+        self: *StreamableHttpServer,
+        request: *std.http.Server.Request,
+        principal: []const u8,
+        session: *Session,
+        body: []const u8,
+    ) !bool {
+        const sid_slice: []const u8 = &session.id;
+        const maybe_resp = try self.mcp_server.handleMessage(body, .{
+            .principal = principal,
+            .session_id = sid_slice,
+            .lifecycle_override = &session.lifecycle,
+            .min_log_level_override = &session.min_log_level,
+        });
+        if (maybe_resp) |resp| {
+            defer self.gpa.free(resp);
+            try request.respond(resp, .{
+                .status = .ok,
+                .keep_alive = false,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                    .{ .name = "mcp-session-id", .value = sid_slice },
+                    .{ .name = "mcp-protocol-version", .value = session.protocol_version },
+                },
+            });
+        } else {
+            try request.respond("", .{
+                .status = .accepted,
+                .keep_alive = false,
+                .extra_headers = &.{
+                    .{ .name = "mcp-session-id", .value = sid_slice },
+                    .{ .name = "mcp-protocol-version", .value = session.protocol_version },
+                },
+            });
+        }
+        return false;
     }
 
     fn handleGetSse(
@@ -1030,7 +711,7 @@ pub const StreamableHttpServer = struct {
         hdrs: ExtractedHeaders,
         principal: []const u8,
     ) !bool {
-        if (!acceptContains(hdrs.accept, "text/event-stream")) {
+        if (!security.acceptContains(hdrs.accept, "text/event-stream")) {
             return try sendSimple(request, .not_acceptable, "{\"error\":\"GET /mcp requires Accept: text/event-stream\"}");
         }
 
@@ -1046,21 +727,9 @@ pub const StreamableHttpServer = struct {
             return try sendSimple(request, .forbidden, "{\"error\":\"session bound to a different principal\"}");
         }
 
-        var last_seen: u64 = 0;
-        if (hdrs.last_event_id) |lei| {
-            const trimmed = std.mem.trim(u8, lei, " \t");
-            if (trimmed.len == 0) {
-                return try sendSimple(request, .bad_request, "{\"error\":\"invalid Last-Event-ID header\"}");
-            }
-            for (trimmed) |c| {
-                if (!std.ascii.isDigit(c)) {
-                    return try sendSimple(request, .bad_request, "{\"error\":\"invalid Last-Event-ID header\"}");
-                }
-            }
-            last_seen = std.fmt.parseInt(u64, trimmed, 10) catch {
-                return try sendSimple(request, .bad_request, "{\"error\":\"invalid Last-Event-ID header\"}");
-            };
-        }
+        var last_seen = security.parseLastEventId(hdrs.last_event_id) catch {
+            return try sendSimple(request, .bad_request, "{\"error\":\"invalid Last-Event-ID header\"}");
+        };
 
         const sid_slice: []const u8 = &sess.id;
         var stream_buf: [4096]u8 = undefined;
@@ -1107,7 +776,7 @@ pub const StreamableHttpServer = struct {
                     error.Timeout => true,
                     error.Canceled => {
                         sess.mutex.unlock(self.io);
-                        return false;
+                        break;
                     },
                 };
                 sess.mutex.unlock(self.io);
@@ -1155,3 +824,50 @@ pub const StreamableHttpServer = struct {
         };
     }
 };
+
+test {
+    std.testing.refAllDecls(session_mod);
+    std.testing.refAllDecls(security);
+    std.testing.refAllDecls(thread_reaper);
+}
+
+test "handlePost SSE error path cleanly terminates chunked stream via bw.end()" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var router = router_mod.Router.init(gpa);
+    defer router.deinit();
+
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var mcp_srv = server_mod.Server.init(failing.allocator(), io, &router, .{});
+    defer mcp_srv.deinit();
+
+    var http_srv = try StreamableHttpServer.init(gpa, io, &mcp_srv, .{
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .prefer_sse_when_accepted = true,
+    });
+    defer http_srv.deinit();
+
+    const sess = try http_srv.createSession("loopback", protocol.PROTOCOL_VERSION, .ready);
+    defer sess.release(gpa);
+
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+    const raw_req = try std.fmt.allocPrint(
+        gpa,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nMcp-Session-Id: {s}\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ &sess.id, body.len, body },
+    );
+    defer gpa.free(raw_req);
+
+    var in_reader = std.Io.Reader.fixed(raw_req);
+    var out_writer: std.Io.Writer.Allocating = .init(gpa);
+    defer out_writer.deinit();
+
+    var http_server = std.http.Server.init(&in_reader, &out_writer.writer);
+    var request = try http_server.receiveHead();
+    try std.testing.expectError(error.OutOfMemory, http_srv.handleHttpRequest(&request));
+
+    const written = out_writer.written();
+    try std.testing.expect(std.mem.indexOf(u8, written, "text/event-stream") != null);
+    try std.testing.expect(std.mem.endsWith(u8, written, "0\r\n\r\n"));
+}

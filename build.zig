@@ -27,7 +27,8 @@ pub fn build(b: *std.Build) void {
     const suite_files = [_][]const u8{
         "tests/lifecycle.zig",
         "tests/cancellation.zig",
-        "tests/streamable_http.zig",
+        "tests/streamable_http_security.zig",
+        "tests/streamable_http_sessions.zig",
         "tests/hardening_audit.zig",
     };
 

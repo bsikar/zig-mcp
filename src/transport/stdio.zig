@@ -2,6 +2,7 @@ const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
 const router_mod = @import("../router.zig");
 const server_mod = @import("../server.zig");
+const ThreadReaper = @import("thread_reaper.zig").ThreadReaper;
 
 pub const StdioConfig = struct {
     in_file: ?std.Io.File = null,
@@ -125,11 +126,6 @@ pub const StdioTransport = struct {
         }
     }
 
-    const WorkerSlot = struct {
-        thread: std.Thread,
-        done: *std.atomic.Value(bool),
-    };
-
     const WorkerArgs = struct {
         transport: *StdioTransport,
         server: *server_mod.Server,
@@ -146,21 +142,8 @@ pub const StdioTransport = struct {
         }) catch return;
         if (maybe_resp) |resp| {
             defer args.transport.gpa.free(resp);
+            // Client pipe may have closed while this worker was running.
             args.transport.writeFrame(resp) catch {};
-        }
-    }
-
-    fn reapFinishedWorkers(self: *StdioTransport, workers: *std.ArrayList(WorkerSlot)) void {
-        var i: usize = 0;
-        while (i < workers.items.len) {
-            if (workers.items[i].done.load(.acquire)) {
-                const slot = workers.swapRemove(i);
-                slot.thread.join();
-                self.gpa.destroy(slot.done);
-                _ = self.reaped_workers.fetchAdd(1, .monotonic);
-            } else {
-                i += 1;
-            }
         }
     }
 
@@ -168,20 +151,28 @@ pub const StdioTransport = struct {
         return jsonrpc.isRequestMethod(self.gpa, raw_line, "tools/call");
     }
 
+    fn handleLineSync(self: *StdioTransport, server: *server_mod.Server, raw_line: []u8) !bool {
+        defer self.gpa.free(raw_line);
+        if (try server.handleMessage(raw_line, .{
+            .principal = self.principal,
+            .sink = self.notificationSink(),
+        })) |resp| {
+            defer self.gpa.free(resp);
+            self.writeFrame(resp) catch return false;
+        }
+        return true;
+    }
+
     /// Runs the blocking stdio server loop until EOF on `in_file` or write failure on `out_file`.
     pub fn serve(self: *StdioTransport, server: *server_mod.Server) !void {
         self.queue = .init(&self.queue_buf);
 
         var reader_future = try self.io.concurrent(readerThreadMain, .{self});
-        var workers: std.ArrayList(WorkerSlot) = .empty;
+        var workers = ThreadReaper.init(self.gpa, &self.reaped_workers);
         defer {
             self.queue.close(self.io);
             reader_future.cancel(self.io);
-            for (workers.items) |slot| {
-                slot.thread.join();
-                self.gpa.destroy(slot.done);
-            }
-            workers.deinit(self.gpa);
+            workers.deinit();
             // Free any unread lines in queue.
             while (self.queue.getOneUncancelable(self.io)) |frame| {
                 switch (frame) {
@@ -192,11 +183,11 @@ pub const StdioTransport = struct {
         }
 
         while (true) {
-            self.reapFinishedWorkers(&workers);
+            workers.reapFinished();
             const frame = self.queue.getOne(self.io) catch |err| switch (err) {
                 error.Closed, error.Canceled => break,
             };
-            self.reapFinishedWorkers(&workers);
+            workers.reapFinished();
 
             switch (frame) {
                 .read_error => break,
@@ -212,43 +203,26 @@ pub const StdioTransport = struct {
                     self.writeFrame(err_resp) catch break;
                 },
                 .line => |raw_line| {
-                    if (self.shouldRunAsync(raw_line) and workers.items.len < self.max_concurrent_tool_calls) {
+                    if (self.shouldRunAsync(raw_line) and workers.activeCount() < self.max_concurrent_tool_calls) {
                         var spawned = false;
-                        if (workers.ensureUnusedCapacity(self.gpa, 1)) |_| {
-                            if (self.gpa.create(std.atomic.Value(bool))) |done| {
-                                done.* = std.atomic.Value(bool).init(false);
-                                if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
-                                    .transport = self,
-                                    .server = server,
-                                    .raw_line = raw_line,
-                                    .done = done,
-                                }})) |thread| {
-                                    workers.appendAssumeCapacity(.{ .thread = thread, .done = done });
-                                    spawned = true;
-                                } else |_| {
-                                    self.gpa.destroy(done);
-                                }
-                            } else |_| {}
+                        if (workers.prepare()) |done| {
+                            if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
+                                .transport = self,
+                                .server = server,
+                                .raw_line = raw_line,
+                                .done = done,
+                            }})) |thread| {
+                                workers.commit(thread, done);
+                                spawned = true;
+                            } else |_| {
+                                workers.abort(done);
+                            }
                         } else |_| {}
                         if (!spawned) {
-                            defer self.gpa.free(raw_line);
-                            if (try server.handleMessage(raw_line, .{
-                                .principal = self.principal,
-                                .sink = self.notificationSink(),
-                            })) |resp| {
-                                defer self.gpa.free(resp);
-                                self.writeFrame(resp) catch break;
-                            }
+                            if (!try self.handleLineSync(server, raw_line)) break;
                         }
                     } else {
-                        defer self.gpa.free(raw_line);
-                        if (try server.handleMessage(raw_line, .{
-                            .principal = self.principal,
-                            .sink = self.notificationSink(),
-                        })) |resp| {
-                            defer self.gpa.free(resp);
-                            self.writeFrame(resp) catch break;
-                        }
+                        if (!try self.handleLineSync(server, raw_line)) break;
                     }
                 },
             }
