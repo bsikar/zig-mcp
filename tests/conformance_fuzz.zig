@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const mcp = @import("mcp");
 const helpers = @import("http_test_helpers.zig");
 
@@ -830,7 +831,7 @@ test "Streamable HTTP C1 Slowloris timeout & stop() unblock, C3 hooks, M1 SSE/ri
     }
 
     // 8. C1: Slowloris partial-header client times out via SO_RCVTIMEO (100ms) and releases connection slot.
-    {
+    if (builtin.os.tag != .windows) {
         const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
         const slow = try addr.connect(io, .{ .mode = .stream });
         defer slow.close(io);
@@ -838,6 +839,12 @@ test "Streamable HTTP C1 Slowloris timeout & stop() unblock, C3 hooks, M1 SSE/ri
         var w = slow.writer(io, &wb);
         try w.interface.writeAll("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:");
         try w.interface.flush();
+
+        var accept_spin: usize = 0;
+        while (http_srv.active_connections.load(.monotonic) == 0 and accept_spin < 1000) : (accept_spin += 1) {
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        try std.testing.expect(http_srv.active_connections.load(.monotonic) >= 1);
 
         var wait_ms: usize = 0;
         while (http_srv.active_connections.load(.monotonic) > 0 and wait_ms < 2000) : (wait_ms += 10) {
@@ -848,6 +855,9 @@ test "Streamable HTTP C1 Slowloris timeout & stop() unblock, C3 hooks, M1 SSE/ri
 }
 
 test "Streamable HTTP stop() immediately unblocks stalled Slowloris socket without deadlock" {
+    // Zig 0.17 std.Io.Threaded.netReadWindows uses raw NT AFD without SO_RCVTIMEO and
+    // marks STATUS_CANCELLED as unreachable, so cross-thread read abort is POSIX-only.
+    if (builtin.os.tag == .windows) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 

@@ -27,30 +27,16 @@ pub const writeSseEvent = session_mod.writeSseEvent;
 
 fn applySocketTimeout(handle: std.Io.net.Socket.Handle, is_read: bool, timeout_ms: u64) void {
     if (timeout_ms == 0) return;
-    if (builtin.os.tag == .windows) {
-        const ws2 = std.os.windows.ws2_32;
-        const WinSock = struct {
-            extern "ws2_32" fn setsockopt(
-                s: std.Io.net.Socket.Handle,
-                level: i32,
-                optname: i32,
-                optval: [*]const u8,
-                optlen: i32,
-            ) callconv(.winapi) i32;
-        };
-        const opt: i32 = if (is_read) ws2.SO.RCVTIMEO else ws2.SO.SNDTIMEO;
-        const ms: u32 = @intCast(@min(timeout_ms, @as(u64, std.math.maxInt(u32))));
-        _ = WinSock.setsockopt(handle, ws2.SOL.SOCKET, opt, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
-    } else {
-        const opt: u32 = if (is_read) std.posix.SO.RCVTIMEO else std.posix.SO.SNDTIMEO;
-        const clamped_s: u64 = @min(timeout_ms / 1000, @as(u64, std.math.maxInt(i32)));
-        const rem_us: u64 = (timeout_ms % 1000) * 1000;
-        const tv = std.posix.timeval{
-            .sec = @intCast(clamped_s),
-            .usec = @intCast(rem_us),
-        };
-        std.posix.setsockopt(handle, std.posix.SOL.SOCKET, opt, std.mem.asBytes(&tv)) catch {};
-    }
+    // Zig 0.17 std.Io.Threaded uses raw NT AFD handles on Windows rather than Winsock2 sockets.
+    if (builtin.os.tag == .windows) return;
+    const opt: u32 = if (is_read) std.posix.SO.RCVTIMEO else std.posix.SO.SNDTIMEO;
+    const clamped_s: u64 = @min(timeout_ms / 1000, @as(u64, std.math.maxInt(i32)));
+    const rem_us: u64 = (timeout_ms % 1000) * 1000;
+    const tv = std.posix.timeval{
+        .sec = @intCast(clamped_s),
+        .usec = @intCast(rem_us),
+    };
+    std.posix.setsockopt(handle, std.posix.SOL.SOCKET, opt, std.mem.asBytes(&tv)) catch {};
 }
 
 /// MCP `2025-11-25` Streamable HTTP transport serving `/mcp` (`POST`, `GET` SSE + `Last-Event-ID`, `DELETE`).
@@ -120,15 +106,6 @@ pub const StreamableHttpServer = struct {
         self.active_streams_mutex.lockUncancelable(self.io);
         for (self.active_streams.items) |*st| {
             st.shutdown(self.io, .both) catch {};
-            if (builtin.os.tag == .windows) {
-                const WinCancel = struct {
-                    extern "kernel32" fn CancelIoEx(
-                        hFile: std.Io.net.Socket.Handle,
-                        lpOverlapped: ?*anyopaque,
-                    ) callconv(.winapi) i32;
-                };
-                _ = WinCancel.CancelIoEx(st.socket.handle, null);
-            }
         }
         self.active_streams_mutex.unlock(self.io);
 
