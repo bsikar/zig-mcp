@@ -120,6 +120,15 @@ pub const StreamableHttpServer = struct {
         self.active_streams_mutex.lockUncancelable(self.io);
         for (self.active_streams.items) |*st| {
             st.shutdown(self.io, .both) catch {};
+            if (builtin.os.tag == .windows) {
+                const WinCancel = struct {
+                    extern "kernel32" fn CancelIoEx(
+                        hFile: std.Io.net.Socket.Handle,
+                        lpOverlapped: ?*anyopaque,
+                    ) callconv(.winapi) i32;
+                };
+                _ = WinCancel.CancelIoEx(st.socket.handle, null);
+            }
         }
         self.active_streams_mutex.unlock(self.io);
 
