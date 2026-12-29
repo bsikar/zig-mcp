@@ -24,6 +24,7 @@ pub const parseValueOwned = parser.parseValueOwned;
 pub const parseMessageFromValue = parser.parseMessageFromValue;
 pub const parseMessageBounded = parser.parseMessageBounded;
 pub const parseMessageOwned = parser.parseMessageOwned;
+pub const extractRequestIdForMethod = parser.extractRequestIdForMethod;
 pub const isRequestMethod = parser.isRequestMethod;
 
 pub const stringifyAlloc = format.stringifyAlloc;

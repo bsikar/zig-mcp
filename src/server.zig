@@ -15,8 +15,12 @@ pub const ServerConfig = struct {
     parse_limits: jsonrpc.ParseLimits = .{},
     /// If true, non-lifecycle methods require `initialize` to have completed first.
     require_initialized: bool = true,
-    /// Upper bound on active resource subscriptions to prevent memory exhaustion.
+    /// Upper bound on active resource subscriptions per session to prevent memory exhaustion.
     max_subscriptions: usize = 1024,
+    /// Global upper bound on active resource subscriptions across all sessions.
+    max_total_subscriptions: usize = 8192,
+    /// Maximum byte length of a single subscribed resource URI.
+    max_subscription_uri_bytes: usize = 2048,
 };
 
 pub const LifecycleState = enum(u8) {
@@ -36,6 +40,9 @@ pub const DispatchOptions = struct {
     min_log_level_override: ?*std.atomic.Value(u8) = null,
     /// When provided, receives the static negotiated protocol version on successful `initialize`.
     negotiated_protocol_version: ?*[]const u8 = null,
+    /// When provided, reuses a cancellation token pre-registered by the transport before spawning
+    /// an async worker thread (eliminates the pipelined `tools/call` + `notifications/cancelled` race).
+    pre_registered_cancel: ?cancel_mod.CancelToken = null,
 };
 
 fn sessionEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -60,6 +67,9 @@ pub const Server = struct {
     lifecycle: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(LifecycleState.uninitialized)),
     min_log_level: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(protocol.LogLevel.info)),
     cancel_registry: cancel_mod.CancelRegistry,
+
+    caps_mutex: std.Io.Mutex = .init,
+    client_capabilities: protocol.ClientCapabilities = .{},
 
     sub_mutex: std.Io.Mutex = .init,
     subscriptions: std.ArrayList(SubscriptionEntry) = .empty,
@@ -93,17 +103,7 @@ pub const Server = struct {
     }
 
     fn logLevelFromByte(raw: u8) protocol.LogLevel {
-        return switch (raw) {
-            @backingInt(protocol.LogLevel.debug) => .debug,
-            @backingInt(protocol.LogLevel.info) => .info,
-            @backingInt(protocol.LogLevel.notice) => .notice,
-            @backingInt(protocol.LogLevel.warning) => .warning,
-            @backingInt(protocol.LogLevel.@"error") => .@"error",
-            @backingInt(protocol.LogLevel.critical) => .critical,
-            @backingInt(protocol.LogLevel.alert) => .alert,
-            @backingInt(protocol.LogLevel.emergency) => .emergency,
-            else => .info,
-        };
+        return protocol.LogLevel.fromByte(raw);
     }
 
     pub fn getLifecycle(self: *const Server) LifecycleState {
@@ -112,6 +112,12 @@ pub const Server = struct {
 
     pub fn getMinLogLevel(self: *const Server) protocol.LogLevel {
         return logLevelFromByte(self.min_log_level.load(.acquire));
+    }
+
+    pub fn getClientCapabilities(self: *Server) protocol.ClientCapabilities {
+        self.caps_mutex.lockUncancelable(self.io);
+        defer self.caps_mutex.unlock(self.io);
+        return self.client_capabilities;
     }
 
     pub fn isSubscribedForSession(self: *Server, session_id: ?[]const u8, uri: []const u8) bool {
@@ -175,6 +181,26 @@ pub const Server = struct {
         self.cancel_registry.cancelSession(self.io, session_id, reason);
     }
 
+    /// Processes an already-parsed JSON-RPC message using `arena` for request-scoped scratch.
+    /// Avoids double JSON parsing when the transport has already parsed the incoming frame.
+    pub fn handleParsedMessage(
+        self: *Server,
+        arena: std.mem.Allocator,
+        msg: jsonrpc.Message,
+        opts: DispatchOptions,
+    ) std.mem.Allocator.Error!?[]u8 {
+        switch (msg) {
+            .notification => |notif| {
+                self.handleNotification(notif, opts);
+                return null;
+            },
+            .response => return null,
+            .request => |req| {
+                return try self.handleRequest(arena, req, opts);
+            },
+        }
+    }
+
     /// Processes a single incoming raw JSON-RPC message.
     /// Returns an owned JSON response slice (allocated from `self.gpa`) or `null` for notifications.
     pub fn handleMessage(
@@ -200,16 +226,7 @@ pub const Server = struct {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, null, mapped.code, mapped.text, null);
         };
 
-        switch (msg) {
-            .notification => |notif| {
-                self.handleNotification(notif, opts);
-                return null;
-            },
-            .response => return null,
-            .request => |req| {
-                return try self.handleRequest(arena, req, opts);
-            },
-        }
+        return try self.handleParsedMessage(arena, msg, opts);
     }
 
     fn handleNotification(self: *Server, notif: jsonrpc.Notification, opts: DispatchOptions) void {
@@ -275,8 +292,9 @@ pub const Server = struct {
             );
         }
 
-        const cancel_tok = try self.cancel_registry.register(self.io, opts.session_id, req.id);
-        defer self.cancel_registry.unregisterToken(self.io, cancel_tok);
+        const owns_cancel_tok = opts.pre_registered_cancel == null;
+        const cancel_tok = opts.pre_registered_cancel orelse try self.cancel_registry.register(self.io, opts.session_id, req.id);
+        defer if (owns_cancel_tok) self.cancel_registry.unregisterToken(self.io, cancel_tok);
         const log_level_ptr = opts.min_log_level_override orelse &self.min_log_level;
 
         var ctx = router_mod.RequestContext{
@@ -346,6 +364,19 @@ pub const Server = struct {
         req: jsonrpc.Request,
         state_ptr: *std.atomic.Value(u8),
     ) std.mem.Allocator.Error!InitializeResult {
+        const cur = lifecycleFromByte(state_ptr.load(.acquire));
+        if (self.config.require_initialized and cur != .uninitialized) {
+            return .{
+                .response = try jsonrpc.formatErrorResponseAlloc(
+                    self.gpa,
+                    req.id,
+                    jsonrpc.ErrorCode.INVALID_REQUEST,
+                    "Server already initialized",
+                    null,
+                ),
+            };
+        }
+
         const params = jsonrpc.decodeParams(protocol.InitializeParams, arena, req.params) catch {
             return .{
                 .response = try jsonrpc.formatErrorResponseAlloc(
@@ -358,9 +389,31 @@ pub const Server = struct {
             };
         };
 
+        if (params.protocolVersion.len == 0) {
+            return .{
+                .response = try jsonrpc.formatErrorResponseAlloc(
+                    self.gpa,
+                    req.id,
+                    jsonrpc.ErrorCode.INVALID_PARAMS,
+                    "protocolVersion must not be empty",
+                    null,
+                ),
+            };
+        }
+
         const negotiated_version = protocol.negotiateProtocolVersion(params.protocolVersion);
 
-        state_ptr.store(@backingInt(LifecycleState.initializing), .release);
+        self.caps_mutex.lockUncancelable(self.io);
+        self.client_capabilities = params.capabilities;
+        self.caps_mutex.unlock(self.io);
+
+        // Only advance uninitialized -> initializing so an already-ready session is never downgraded.
+        _ = state_ptr.cmpxchgStrong(
+            @backingInt(LifecycleState.uninitialized),
+            @backingInt(LifecycleState.initializing),
+            .acq_rel,
+            .acquire,
+        );
 
         const result = protocol.InitializeResult{
             .protocolVersion = negotiated_version,
@@ -423,15 +476,19 @@ pub const Server = struct {
         const name_val = p.object.get("name") orelse {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing tool name", null);
         };
-        if (name_val != .string) {
-            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Tool name must be a string", null);
+        if (name_val != .string or name_val.string.len == 0) {
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Tool name must be a non-empty string", null);
         }
 
         const tool = self.router.findTool(name_val.string) orelse {
-            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.METHOD_NOT_FOUND, "Unknown tool", null);
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Unknown tool", null);
         };
 
-        const raw_args = p.object.get("arguments");
+        const raw_args: ?std.json.Value = if (p.object.get("arguments")) |av| switch (av) {
+            .object => av,
+            .null => null,
+            else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Tool arguments must be an object", null),
+        } else null;
 
         if (self.router.before_tool_call) |hook| {
             switch (hook.check_fn(hook.userdata, ctx, tool.def.name, raw_args)) {
@@ -548,8 +605,8 @@ pub const Server = struct {
         const uri_val = p.object.get("uri") orelse {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing uri", null);
         };
-        if (uri_val != .string) {
-            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "uri must be a string", null);
+        if (uri_val != .string or uri_val.string.len == 0) {
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "uri must be a non-empty string", null);
         }
 
         const Result = struct {
@@ -560,7 +617,9 @@ pub const Server = struct {
             const contents = res.handler(res.userdata, ctx, uri_val.string) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Cancelled => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null),
-                else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, @errorName(err), null),
+                error.InvalidParams => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid resource parameters", null),
+                error.ResourceNotFound => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.RESOURCE_NOT_FOUND, "Resource not found", null),
+                else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, "Internal resource error", null),
             };
             if (ctx.isCancelled()) {
                 return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null);
@@ -573,7 +632,9 @@ pub const Server = struct {
                 const contents = tmpl.handler(tmpl.userdata, ctx, uri_val.string, captured) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Cancelled => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null),
-                    else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, @errorName(err), null),
+                    error.InvalidParams => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid resource parameters", null),
+                    error.ResourceNotFound => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.RESOURCE_NOT_FOUND, "Resource not found", null),
+                    else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, "Internal resource error", null),
                 };
                 if (ctx.isCancelled()) {
                     return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null);
@@ -586,12 +647,18 @@ pub const Server = struct {
     }
 
     fn handleResourcesSubscribe(self: *Server, req: jsonrpc.Request, session_id: ?[]const u8) std.mem.Allocator.Error![]u8 {
+        if (!self.router.enable_resource_subscribe) {
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.METHOD_NOT_FOUND, "Resource subscriptions not supported", null);
+        }
         const p = req.params orelse {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing uri", null);
         };
         if (p != .object) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid params", null);
         const uri_val = p.object.get("uri") orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing uri", null);
-        if (uri_val != .string) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "uri must be a string", null);
+        if (uri_val != .string or uri_val.string.len == 0) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "uri must be a non-empty string", null);
+        if (uri_val.string.len > self.config.max_subscription_uri_bytes) {
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Resource URI exceeds maximum allowed length", null);
+        }
 
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
@@ -604,7 +671,7 @@ pub const Server = struct {
                 session_count += 1;
             }
         }
-        if (session_count >= self.config.max_subscriptions) {
+        if (session_count >= self.config.max_subscriptions or self.subscriptions.items.len >= self.config.max_total_subscriptions) {
             return try jsonrpc.formatErrorResponseAlloc(
                 self.gpa,
                 req.id,
@@ -625,12 +692,15 @@ pub const Server = struct {
     }
 
     fn handleResourcesUnsubscribe(self: *Server, req: jsonrpc.Request, session_id: ?[]const u8) std.mem.Allocator.Error![]u8 {
+        if (!self.router.enable_resource_subscribe) {
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.METHOD_NOT_FOUND, "Resource subscriptions not supported", null);
+        }
         const p = req.params orelse {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing uri", null);
         };
         if (p != .object) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid params", null);
         const uri_val = p.object.get("uri") orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing uri", null);
-        if (uri_val != .string) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "uri must be a string", null);
+        if (uri_val != .string or uri_val.string.len == 0) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "uri must be a non-empty string", null);
 
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
@@ -681,7 +751,7 @@ pub const Server = struct {
         };
         if (p != .object) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid params", null);
         const name_val = p.object.get("name") orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing prompt name", null);
-        if (name_val != .string) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Prompt name must be a string", null);
+        if (name_val != .string or name_val.string.len == 0) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Prompt name must be a non-empty string", null);
 
         const prompt = self.router.findPrompt(name_val.string) orelse {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Unknown prompt", null);
@@ -693,11 +763,30 @@ pub const Server = struct {
             else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Prompt arguments must be an object", null),
         } else null;
 
+        if (args_map) |m| {
+            var it = m.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .string) {
+                    return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Prompt argument values must be strings", null);
+                }
+            }
+        }
+        if (prompt.def.arguments) |declared_args| {
+            for (declared_args) |decl| {
+                if (decl.required orelse false) {
+                    const provided = if (args_map) |m| m.get(decl.name) else null;
+                    if (provided == null) {
+                        return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing required prompt argument", null);
+                    }
+                }
+            }
+        }
+
         const result = prompt.handler(prompt.userdata, ctx, args_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Cancelled => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null),
             error.InvalidParams => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid prompt arguments", null),
-            else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, @errorName(err), null),
+            else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, "Internal prompt error", null),
         };
         if (ctx.isCancelled()) {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null);
@@ -734,22 +823,53 @@ pub const Server = struct {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Unsupported ref.type", null);
         };
 
+        if (p.object.get("context")) |ctx_val| {
+            switch (ctx_val) {
+                .null => {},
+                .object => |ctx_obj| {
+                    if (ctx_obj.get("arguments")) |cargs| {
+                        switch (cargs) {
+                            .null => {},
+                            .object => |cm| {
+                                var cit = cm.iterator();
+                                while (cit.next()) |entry| {
+                                    if (entry.value_ptr.* != .string) {
+                                        return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid completion context arguments", null);
+                                    }
+                                }
+                            },
+                            else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid completion context arguments", null),
+                        }
+                    }
+                },
+                else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid completion context", null),
+            }
+        }
+
         const arg_name = arg_val.object.get("name") orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing argument.name", null);
         const arg_value = arg_val.object.get("value") orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing argument.value", null);
         if (arg_name != .string or arg_value != .string) {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid argument fields", null);
         }
 
-        const comp_result = handler(self.router.completion_userdata, ctx, ref, .{
+        var comp_result = handler(self.router.completion_userdata, ctx, ref, .{
             .name = arg_name.string,
             .value = arg_value.string,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Cancelled => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null),
-            else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, @errorName(err), null),
+            error.InvalidParams => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid completion parameters", null),
+            else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INTERNAL_ERROR, "Internal completion error", null),
         };
         if (ctx.isCancelled()) {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.REQUEST_CANCELLED, "Request cancelled", null);
+        }
+
+        // MCP 2025-11-25 requires completion.values to contain at most 100 items.
+        if (comp_result.values.len > 100) {
+            if (comp_result.total == null) comp_result.total = comp_result.values.len;
+            comp_result.values = comp_result.values[0..100];
+            comp_result.hasMore = true;
         }
 
         const Result = struct {
@@ -763,6 +883,9 @@ pub const Server = struct {
         req: jsonrpc.Request,
         log_level_ptr: *std.atomic.Value(u8),
     ) std.mem.Allocator.Error![]u8 {
+        if (!self.router.enable_logging) {
+            return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.METHOD_NOT_FOUND, "Logging not supported", null);
+        }
         const p = req.params orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing level", null);
         if (p != .object) return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid params", null);
         const lvl_val = p.object.get("level") orelse return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Missing level", null);

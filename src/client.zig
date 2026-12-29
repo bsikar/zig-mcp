@@ -160,32 +160,48 @@ pub const Client = struct {
         return try self.readResponseFor(id);
     }
 
+    fn isEmptyArgs(comptime T: type) bool {
+        if (T == void) return true;
+        return switch (@typeInfo(T)) {
+            .@"struct" => |st| st.field_names.len == 0,
+            else => false,
+        };
+    }
+
+    fn normalizeObjectArgs(arguments: anytype) if (isEmptyArgs(@TypeOf(arguments))) protocol.EmptyObject else @TypeOf(arguments) {
+        if (comptime isEmptyArgs(@TypeOf(arguments))) {
+            return .{};
+        }
+        return arguments;
+    }
+
     pub fn callToolAsync(
         self: *Client,
         name: []const u8,
         arguments: anytype,
         progress_token: ?protocol.ProgressToken,
     ) !jsonrpc.Id {
+        const norm_args = normalizeObjectArgs(arguments);
         if (progress_token) |pt| {
             const Meta = struct { progressToken: protocol.ProgressToken };
             const Params = struct {
                 name: []const u8,
-                arguments: @TypeOf(arguments),
+                arguments: @TypeOf(norm_args),
                 _meta: Meta,
             };
             return try self.sendRequestAsync("tools/call", Params{
                 .name = name,
-                .arguments = arguments,
+                .arguments = norm_args,
                 ._meta = .{ .progressToken = pt },
             });
         } else {
             const Params = struct {
                 name: []const u8,
-                arguments: @TypeOf(arguments),
+                arguments: @TypeOf(norm_args),
             };
             return try self.sendRequestAsync("tools/call", Params{
                 .name = name,
-                .arguments = arguments,
+                .arguments = norm_args,
             });
         }
     }
@@ -221,13 +237,14 @@ pub const Client = struct {
     }
 
     pub fn getPrompt(self: *Client, name: []const u8, arguments: anytype) !jsonrpc.Parsed(jsonrpc.Response) {
+        const norm_args = normalizeObjectArgs(arguments);
         const Params = struct {
             name: []const u8,
-            arguments: @TypeOf(arguments),
+            arguments: @TypeOf(norm_args),
         };
         return try self.call("prompts/get", Params{
             .name = name,
-            .arguments = arguments,
+            .arguments = norm_args,
         });
     }
 

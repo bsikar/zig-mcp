@@ -35,6 +35,10 @@ pub const RequestContext = struct {
 
     /// Emits `notifications/progress` if the client attached `_meta.progressToken`.
     pub fn reportProgress(self: *RequestContext, progress: f64, total: ?f64, message: ?[]const u8) anyerror!void {
+        if (!std.math.isFinite(progress)) return error.InvalidProgress;
+        if (total) |t| {
+            if (!std.math.isFinite(t)) return error.InvalidProgress;
+        }
         const tok = self.progress_token orelse return;
         const s = self.sink orelse return;
         const notif = protocol.ProgressNotification{
@@ -56,7 +60,7 @@ pub const RequestContext = struct {
     ) anyerror!void {
         const s = self.sink orelse return;
         const min_level: protocol.LogLevel = if (self.min_log_level) |atomic|
-            @fromBackingInt(@intCast(atomic.load(.acquire)))
+            protocol.LogLevel.fromByte(atomic.load(.acquire))
         else
             .info;
         if (!min_level.shouldEmit(level)) return;
@@ -182,6 +186,10 @@ pub const RegisteredPrompt = struct {
     handler: PromptHandlerFn,
 };
 
+pub const RegisterError = error{
+    DuplicateRegistration,
+} || std.mem.Allocator.Error;
+
 pub const Router = struct {
     gpa: std.mem.Allocator,
     tools: std.ArrayList(RegisteredTool) = .empty,
@@ -193,6 +201,9 @@ pub const Router = struct {
     before_tool_call: ?BeforeToolCallHook = null,
     enable_resource_subscribe: bool = true,
     enable_logging: bool = true,
+    tools_list_changed: bool = false,
+    resources_list_changed: bool = false,
+    prompts_list_changed: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Router {
         return .{ .gpa = gpa };
@@ -237,7 +248,16 @@ pub const Router = struct {
         spec: ToolSpec,
         userdata: ?*anyopaque,
         comptime handler_fn: anytype,
-    ) std.mem.Allocator.Error!void {
+    ) RegisterError!void {
+        comptime {
+            if (Params != void and @typeInfo(Params) != .@"struct") {
+                @compileError("zig-mcp: tool Params must be void or a struct (MCP inputSchema must have type 'object'): " ++ @typeName(Params));
+            }
+            if (Output != void and @typeInfo(Output) != .@"struct") {
+                @compileError("zig-mcp: tool Output must be void or a struct (MCP outputSchema must have type 'object'): " ++ @typeName(Output));
+            }
+        }
+        if (self.findTool(spec.name) != null) return error.DuplicateRegistration;
         const input_schema = comptime schema.generateRootSchema(Params);
         const output_schema: ?protocol.RawJson = if (Output != void)
             .{ .bytes = comptime schema.generateRootSchema(Output) }
@@ -282,7 +302,7 @@ pub const Router = struct {
         comptime Output: type,
         spec: ToolSpec,
         comptime handler_fn: anytype,
-    ) std.mem.Allocator.Error!void {
+    ) RegisterError!void {
         return self.addToolInternal(null, Params, Output, spec, null, handler_fn);
     }
 
@@ -296,7 +316,7 @@ pub const Router = struct {
         spec: ToolSpec,
         userdata: *UserData,
         comptime handler_fn: anytype,
-    ) std.mem.Allocator.Error!void {
+    ) RegisterError!void {
         return self.addToolInternal(UserData, Params, Output, spec, userdata, handler_fn);
     }
 
@@ -306,7 +326,8 @@ pub const Router = struct {
         def: protocol.ToolDefinition,
         userdata: ?*anyopaque,
         dispatch: ToolDispatchFn,
-    ) std.mem.Allocator.Error!void {
+    ) RegisterError!void {
+        if (self.findTool(def.name) != null) return error.DuplicateRegistration;
         try self.tools.append(self.gpa, .{
             .def = def,
             .userdata = userdata,
@@ -319,7 +340,8 @@ pub const Router = struct {
         spec: ResourceSpec,
         userdata: ?*anyopaque,
         handler: ResourceHandlerFn,
-    ) std.mem.Allocator.Error!void {
+    ) RegisterError!void {
+        if (self.findResource(spec.uri) != null) return error.DuplicateRegistration;
         try self.resources.append(self.gpa, .{
             .def = .{
                 .uri = spec.uri,
@@ -340,7 +362,10 @@ pub const Router = struct {
         spec: ResourceTemplateSpec,
         userdata: ?*anyopaque,
         handler: ResourceTemplateHandlerFn,
-    ) std.mem.Allocator.Error!void {
+    ) RegisterError!void {
+        for (self.resource_templates.items) |*t| {
+            if (std.mem.eql(u8, t.def.uriTemplate, spec.uriTemplate)) return error.DuplicateRegistration;
+        }
         try self.resource_templates.append(self.gpa, .{
             .def = .{
                 .uriTemplate = spec.uriTemplate,
@@ -360,7 +385,8 @@ pub const Router = struct {
         spec: PromptSpec,
         userdata: ?*anyopaque,
         handler: PromptHandlerFn,
-    ) std.mem.Allocator.Error!void {
+    ) RegisterError!void {
+        if (self.findPrompt(spec.name) != null) return error.DuplicateRegistration;
         try self.prompts.append(self.gpa, .{
             .def = .{
                 .name = spec.name,
@@ -396,12 +422,12 @@ pub const Router = struct {
 
     pub fn capabilities(self: *const Router) protocol.ServerCapabilities {
         return .{
-            .tools = if (self.tools.items.len > 0) .{ .listChanged = false } else null,
+            .tools = if (self.tools.items.len > 0) .{ .listChanged = self.tools_list_changed } else null,
             .resources = if (self.resources.items.len > 0 or self.resource_templates.items.len > 0)
-                .{ .subscribe = self.enable_resource_subscribe, .listChanged = false }
+                .{ .subscribe = self.enable_resource_subscribe, .listChanged = self.resources_list_changed }
             else
                 null,
-            .prompts = if (self.prompts.items.len > 0) .{ .listChanged = false } else null,
+            .prompts = if (self.prompts.items.len > 0) .{ .listChanged = self.prompts_list_changed } else null,
             .logging = if (self.enable_logging) .{} else null,
             .completions = if (self.completion_handler != null) .{} else null,
         };

@@ -1,5 +1,6 @@
 const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
+const cancel_mod = @import("../cancel.zig");
 const router_mod = @import("../router.zig");
 const server_mod = @import("../server.zig");
 const ThreadReaper = @import("thread_reaper.zig").ThreadReaper;
@@ -49,8 +50,13 @@ pub const StdioTransport = struct {
     }
 
     /// Writes a single newline-delimited JSON frame to `out_file` and flushes immediately.
-    /// Strict `stdout` purity: only JSON-RPC frames are ever emitted here.
+    /// Strict `stdout` purity: only single-line JSON-RPC frames are ever emitted here.
+    /// Rejects any frame containing embedded `\r` or `\n` characters to guarantee NDJSON framing.
     pub fn writeFrame(self: *StdioTransport, raw_json: []const u8) !void {
+        if (std.mem.indexOfAny(u8, raw_json, "\r\n") != null) {
+            return error.InvalidNdjsonFrame;
+        }
+
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
 
@@ -131,14 +137,17 @@ pub const StdioTransport = struct {
         server: *server_mod.Server,
         raw_line: []u8,
         done: *std.atomic.Value(bool),
+        cancel_tok: cancel_mod.CancelToken,
     };
 
     fn workerMain(args: WorkerArgs) void {
         defer args.done.store(true, .release);
+        defer args.server.cancel_registry.unregisterToken(args.transport.io, args.cancel_tok);
         defer args.transport.gpa.free(args.raw_line);
         const maybe_resp = args.server.handleMessage(args.raw_line, .{
             .principal = args.transport.principal,
             .sink = args.transport.notificationSink(),
+            .pre_registered_cancel = args.cancel_tok,
         }) catch return;
         if (maybe_resp) |resp| {
             defer args.transport.gpa.free(resp);
@@ -169,9 +178,13 @@ pub const StdioTransport = struct {
 
         var reader_future = try self.io.concurrent(readerThreadMain, .{self});
         var workers = ThreadReaper.init(self.gpa, &self.reaped_workers);
+        var cancel_workers_on_exit = false;
         defer {
             self.queue.close(self.io);
             reader_future.cancel(self.io);
+            if (cancel_workers_on_exit) {
+                server.cancelSession(null, "transport closed");
+            }
             workers.deinit();
             // Free any unread lines in queue.
             while (self.queue.getOneUncancelable(self.io)) |frame| {
@@ -190,7 +203,10 @@ pub const StdioTransport = struct {
             workers.reapFinished();
 
             switch (frame) {
-                .read_error => break,
+                .read_error => {
+                    cancel_workers_on_exit = true;
+                    break;
+                },
                 .too_long => {
                     const err_resp = try jsonrpc.formatErrorResponseAlloc(
                         self.gpa,
@@ -200,29 +216,51 @@ pub const StdioTransport = struct {
                         null,
                     );
                     defer self.gpa.free(err_resp);
-                    self.writeFrame(err_resp) catch break;
+                    self.writeFrame(err_resp) catch {
+                        cancel_workers_on_exit = true;
+                        break;
+                    };
                 },
                 .line => |raw_line| {
-                    if (self.shouldRunAsync(raw_line) and workers.activeCount() < self.max_concurrent_tool_calls) {
+                    const async_req_id = if (workers.activeCount() < self.max_concurrent_tool_calls)
+                        jsonrpc.extractRequestIdForMethod(self.gpa, raw_line, "tools/call", server.config.parse_limits)
+                    else
+                        null;
+                    if (async_req_id) |req_id| {
+                        defer req_id.free(self.gpa);
                         var spawned = false;
-                        if (workers.prepare()) |done| {
-                            if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
-                                .transport = self,
-                                .server = server,
-                                .raw_line = raw_line,
-                                .done = done,
-                            }})) |thread| {
-                                workers.commit(thread, done);
-                                spawned = true;
+                        // Pre-register the cancel token on the reader/dispatch thread BEFORE spawning
+                        // so a pipelined `notifications/cancelled` arriving immediately cannot race.
+                        if (server.cancel_registry.register(self.io, null, req_id)) |cancel_tok| {
+                            if (workers.prepare()) |done| {
+                                if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
+                                    .transport = self,
+                                    .server = server,
+                                    .raw_line = raw_line,
+                                    .done = done,
+                                    .cancel_tok = cancel_tok,
+                                }})) |thread| {
+                                    workers.commit(thread, done);
+                                    spawned = true;
+                                } else |_| {
+                                    workers.abort(done);
+                                    server.cancel_registry.unregisterToken(self.io, cancel_tok);
+                                }
                             } else |_| {
-                                workers.abort(done);
+                                server.cancel_registry.unregisterToken(self.io, cancel_tok);
                             }
                         } else |_| {}
                         if (!spawned) {
-                            if (!try self.handleLineSync(server, raw_line)) break;
+                            if (!try self.handleLineSync(server, raw_line)) {
+                                cancel_workers_on_exit = true;
+                                break;
+                            }
                         }
                     } else {
-                        if (!try self.handleLineSync(server, raw_line)) break;
+                        if (!try self.handleLineSync(server, raw_line)) {
+                            cancel_workers_on_exit = true;
+                            break;
+                        }
                     }
                 },
             }
@@ -324,4 +362,56 @@ test "stdio LineAccumulator handles exact max_line_bytes on LF, Windows CRLF, an
 
     const f_over_crlf = (try acc.finishLine("123456789\r")) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(IncomingFrame.too_long, f_over_crlf);
+}
+
+test "deterministic PRNG fuzz: stdio LineAccumulator maintains max_line_bytes invariant across arbitrary chunk splits" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x57D1_0F02_1125);
+    const rand = prng.random();
+
+    var raw: [128]u8 = undefined;
+    for (0..500) |_| {
+        const limit = rand.intRangeAtMost(usize, 0, 32);
+        var acc = LineAccumulator.init(gpa, limit);
+        defer acc.deinit();
+
+        const total = rand.intRangeAtMost(usize, 0, raw.len);
+        for (raw[0..total]) |*b| {
+            const pick = rand.intRangeAtMost(u8, 0, 9);
+            b.* = switch (pick) {
+                0 => '\n',
+                1 => '\r',
+                else => 'a' + (pick % 26),
+            };
+        }
+
+        var pos: usize = 0;
+        while (pos < total) {
+            const chunk_len = rand.intRangeAtMost(usize, 1, @min(@as(usize, 16), total - pos));
+            const chunk = raw[pos .. pos + chunk_len];
+            pos += chunk_len;
+
+            var start: usize = 0;
+            for (chunk, 0..) |b, i| {
+                if (b == '\n') {
+                    if (try acc.finishLine(chunk[start..i])) |frame| {
+                        if (frame == .line) {
+                            try std.testing.expect(frame.line.len <= limit);
+                            gpa.free(frame.line);
+                        }
+                    }
+                    start = i + 1;
+                }
+            }
+            if (start < chunk.len) {
+                try acc.pushChunk(chunk[start..]);
+            }
+        }
+        if (try acc.finishEof()) |frame| {
+            if (frame == .line) {
+                try std.testing.expect(frame.line.len <= limit);
+                gpa.free(frame.line);
+            }
+        }
+    }
 }

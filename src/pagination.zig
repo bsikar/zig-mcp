@@ -25,6 +25,7 @@ pub fn decodeCursor(cursor: []const u8) CursorError!usize {
     if (!std.mem.startsWith(u8, decoded, "o:")) return error.InvalidCursor;
     const digits = decoded[2..];
     if (digits.len == 0) return error.InvalidCursor;
+    if (digits.len > 1 and digits[0] == '0') return error.InvalidCursor;
     for (digits) |c| {
         if (!std.ascii.isDigit(c)) return error.InvalidCursor;
     }

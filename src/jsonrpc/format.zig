@@ -77,6 +77,20 @@ pub fn formatErrorResponseAlloc(
     return try out.toOwnedSlice();
 }
 
+fn writeOptionalParams(jw: *std.json.Stringify, params: anytype) std.mem.Allocator.Error!void {
+    const P = @TypeOf(params);
+    if (P == @TypeOf(null) or P == void) return;
+    if (@typeInfo(P) == .optional) {
+        if (params) |inner| {
+            jw.objectField("params") catch return error.OutOfMemory;
+            jw.write(inner) catch return error.OutOfMemory;
+        }
+        return;
+    }
+    jw.objectField("params") catch return error.OutOfMemory;
+    jw.write(params) catch return error.OutOfMemory;
+}
+
 pub fn formatRequestAlloc(allocator: std.mem.Allocator, id: Id, method: []const u8, params: anytype) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -88,10 +102,7 @@ pub fn formatRequestAlloc(allocator: std.mem.Allocator, id: Id, method: []const 
     id.jsonStringify(&jw) catch return error.OutOfMemory;
     jw.objectField("method") catch return error.OutOfMemory;
     jw.write(method) catch return error.OutOfMemory;
-    if (@TypeOf(params) != @TypeOf(null) and @TypeOf(params) != void) {
-        jw.objectField("params") catch return error.OutOfMemory;
-        jw.write(params) catch return error.OutOfMemory;
-    }
+    try writeOptionalParams(&jw, params);
     jw.endObject() catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -105,10 +116,7 @@ pub fn formatNotificationAlloc(allocator: std.mem.Allocator, method: []const u8,
     jw.write(VERSION) catch return error.OutOfMemory;
     jw.objectField("method") catch return error.OutOfMemory;
     jw.write(method) catch return error.OutOfMemory;
-    if (@TypeOf(params) != @TypeOf(null) and @TypeOf(params) != void) {
-        jw.objectField("params") catch return error.OutOfMemory;
-        jw.write(params) catch return error.OutOfMemory;
-    }
+    try writeOptionalParams(&jw, params);
     jw.endObject() catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }

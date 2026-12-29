@@ -1,17 +1,92 @@
 const std = @import("std");
+const server_mod = @import("../../server.zig");
 
 pub const AuthResult = union(enum) {
     ok: []const u8,
     unauthorized: []const u8,
+    unauthorized_challenge: struct {
+        message: []const u8,
+        www_authenticate: []const u8,
+    },
     forbidden: []const u8,
 };
 
 pub const AuthCallback = struct {
     userdata: ?*anyopaque = null,
-    verify_fn: *const fn (
+    /// Legacy/simple callback receiving only `Authorization` header.
+    verify_fn: ?*const fn (
         userdata: ?*anyopaque,
         authorization_header: ?[]const u8,
-    ) AuthResult,
+    ) AuthResult = null,
+    /// Extended callback receiving request-scoped `arena` and `Host` header (takes precedence over `verify_fn`).
+    verify_request_fn: ?*const fn (
+        userdata: ?*anyopaque,
+        arena: std.mem.Allocator,
+        host: ?[]const u8,
+        authorization_header: ?[]const u8,
+    ) AuthResult = null,
+
+    pub fn verify(
+        self: AuthCallback,
+        arena: std.mem.Allocator,
+        host: ?[]const u8,
+        authorization_header: ?[]const u8,
+    ) AuthResult {
+        if (self.verify_request_fn) |vrf| {
+            return vrf(self.userdata, arena, host, authorization_header);
+        }
+        if (self.verify_fn) |vf| {
+            return vf(self.userdata, authorization_header);
+        }
+        return .{ .unauthorized = "auth callback unconfigured" };
+    }
+};
+
+pub const WellKnownResponse = struct {
+    status: std.http.Status = .ok,
+    content_type: []const u8 = "application/json",
+    body: []const u8,
+};
+
+pub const WellKnownHandler = struct {
+    userdata: ?*anyopaque = null,
+    handle_fn: *const fn (
+        userdata: ?*anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+        host: ?[]const u8,
+    ) ?WellKnownResponse,
+};
+
+pub const RateLimitDecision = union(enum) {
+    allow,
+    limited: struct {
+        retry_after_s: ?u32 = null,
+        message: []const u8 = "rate limit exceeded",
+    },
+};
+
+pub const RateLimitHook = struct {
+    userdata: ?*anyopaque = null,
+    check_fn: *const fn (
+        userdata: ?*anyopaque,
+        principal: []const u8,
+        method: std.http.Method,
+        path: []const u8,
+    ) RateLimitDecision,
+};
+
+pub const ServerFactory = struct {
+    userdata: ?*anyopaque = null,
+    create_fn: *const fn (
+        userdata: ?*anyopaque,
+        session_id: []const u8,
+        principal: []const u8,
+    ) anyerror!*server_mod.Server,
+    destroy_fn: *const fn (
+        userdata: ?*anyopaque,
+        server: *server_mod.Server,
+    ) void,
 };
 
 pub const StreamableHttpConfig = struct {
@@ -32,6 +107,8 @@ pub const StreamableHttpConfig = struct {
     max_sessions: usize = 256,
     /// Maximum concurrent TCP connection handler threads.
     max_connections: usize = 128,
+    /// Maximum concurrent `GET /mcp` SSE streams per session (0 disables per-session cap).
+    max_sse_streams_per_session: usize = 4,
     /// If true, forces SSE streaming on POST requests when client sends `Accept: text/event-stream`.
     prefer_sse_when_accepted: bool = false,
     /// Periodic SSE keepalive interval in milliseconds for detecting silent client disconnects (0 uses 15s).
@@ -40,6 +117,16 @@ pub const StreamableHttpConfig = struct {
     session_ttl_ms: u64 = 30 * 60 * 1000,
     /// When true and `max_sessions` is full of non-expired sessions, evict the least-recently-used idle session.
     evict_lru_on_full: bool = false,
+    /// Socket receive timeout (`SO_RCVTIMEO`) in milliseconds to defend against Slowloris stalls (0 disables).
+    read_timeout_ms: u64 = 30_000,
+    /// Socket send timeout (`SO_SNDTIMEO`) in milliseconds (0 disables).
+    write_timeout_ms: u64 = 30_000,
+    /// Optional handler for unauthenticated `GET /.well-known/...` discovery endpoints (e.g. RFC 9728).
+    well_known_handler: ?WellKnownHandler = null,
+    /// Optional per-request rate-limiting hook invoked after authentication.
+    rate_limit_hook: ?RateLimitHook = null,
+    /// Optional factory producing an isolated `*mcp.Server` instance per HTTP session.
+    server_factory: ?ServerFactory = null,
 };
 
 pub const InitError = error{
@@ -104,6 +191,7 @@ pub fn stripQuery(target: []const u8) []const u8 {
 
 fn isStrictDecimalPort(port: []const u8) bool {
     if (port.len == 0 or port.len > 5) return false;
+    if (port[0] == '0') return false;
     for (port) |c| {
         if (!std.ascii.isDigit(c)) return false;
     }
@@ -138,9 +226,9 @@ fn isDefaultAllowedHost(host: []const u8) bool {
 
 fn isDefaultAllowedOrigin(origin: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(origin, "null")) return false;
-    const prefix = if (std.mem.startsWith(u8, origin, "http://"))
+    const prefix = if (std.ascii.startsWithIgnoreCase(origin, "http://"))
         origin["http://".len..]
-    else if (std.mem.startsWith(u8, origin, "https://"))
+    else if (std.ascii.startsWithIgnoreCase(origin, "https://"))
         origin["https://".len..]
     else
         return false;
@@ -149,27 +237,51 @@ fn isDefaultAllowedOrigin(origin: []const u8) bool {
     return isDefaultAllowedHost(prefix);
 }
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+fn isZeroQValue(raw: []const u8) bool {
+    const val = std.mem.trim(u8, raw, " \t");
+    if (val.len == 0) return false;
+    if (std.mem.eql(u8, val, "0")) return true;
+    if (val.len >= 2 and val[0] == '0' and val[1] == '.') {
+        for (val[2..]) |c| {
+            if (c != '0') return false;
+        }
+        return true;
     }
     return false;
 }
 
+/// Parses an RFC 9110 `Accept` header (comma-separated media ranges) and returns
+/// true iff `needle` (e.g. `"text/event-stream"`) appears as an exact media type
+/// with a non-zero quality factor (`q` not equal to `0` / `0.000`).
 pub fn acceptContains(accept: ?[]const u8, needle: []const u8) bool {
     const a = accept orelse return false;
-    return containsIgnoreCase(a, needle);
+    var ranges = std.mem.splitScalar(u8, a, ',');
+    while (ranges.next()) |range| {
+        var params = std.mem.splitScalar(u8, range, ';');
+        const media = std.mem.trim(u8, params.next() orelse continue, " \t");
+        if (!std.ascii.eqlIgnoreCase(media, needle)) continue;
+        var disallowed = false;
+        while (params.next()) |param| {
+            const trimmed = std.mem.trim(u8, param, " \t");
+            const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+            const key = std.mem.trim(u8, trimmed[0..eq], " \t");
+            if (std.ascii.eqlIgnoreCase(key, "q")) {
+                if (isZeroQValue(trimmed[eq + 1 ..])) {
+                    disallowed = true;
+                    break;
+                }
+            }
+        }
+        if (!disallowed) return true;
+    }
+    return false;
 }
 
 pub const HostValidation = enum { ok, missing, forbidden };
 
 pub fn validateHost(config: *const StreamableHttpConfig, host_opt: ?[]const u8, version: std.http.Version) HostValidation {
-    const host = host_opt orelse {
-        return if (version == .@"HTTP/1.1") .missing else .ok;
-    };
+    _ = version;
+    const host = host_opt orelse return .missing;
     if (config.allowed_hosts) |allowed| {
         for (allowed) |a| {
             if (std.ascii.eqlIgnoreCase(host, a)) return .ok;
@@ -214,6 +326,7 @@ pub const ExtractedHeaders = struct {
     duplicate_authorization: bool = false,
     accept: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
+    duplicate_content_type: bool = false,
     session_id: ?[]const u8 = null,
     duplicate_session_id: bool = false,
     protocol_version: ?[]const u8 = null,
@@ -229,6 +342,7 @@ pub fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.
         .version = request.head.version,
         .content_type = if (request.head.content_type) |ct| try arena.dupe(u8, ct) else null,
     };
+    var saw_content_type = false;
     var it = request.iterateHeaders();
     while (it.next()) |hdr| {
         if (std.ascii.eqlIgnoreCase(hdr.name, "host")) {
@@ -236,9 +350,14 @@ pub fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "origin")) {
             if (h.origin != null) h.duplicate_origin = true else h.origin = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-fetch-site")) {
-            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, hdr.value, " \t"), "cross-site")) {
-                h.cross_site_fetch = true;
+            var sites = std.mem.splitScalar(u8, hdr.value, ',');
+            while (sites.next()) |site| {
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, site, " \t"), "cross-site")) {
+                    h.cross_site_fetch = true;
+                }
             }
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "content-type")) {
+            if (saw_content_type) h.duplicate_content_type = true else saw_content_type = true;
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
             if (h.authorization != null) h.duplicate_authorization = true else h.authorization = try arena.dupe(u8, hdr.value);
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "accept")) {
@@ -256,4 +375,38 @@ pub fn extractHeaders(arena: std.mem.Allocator, request: *const std.http.Server.
         }
     }
     return h;
+}
+
+test "deterministic PRNG fuzz: HTTP security parsers handle arbitrary inputs cleanly" {
+    var prng = std.Random.DefaultPrng.init(0x5E5E_A11D_0001);
+    const rand = prng.random();
+    const cfg = StreamableHttpConfig{};
+
+    const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/?&#%=,;.[ ]-_\t\r\n";
+    var buf: [128]u8 = undefined;
+    for (0..1000) |_| {
+        const n = rand.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..n]) |*c| {
+            c.* = if (rand.intRangeAtMost(u8, 0, 7) == 0)
+                rand.int(u8)
+            else
+                alpha[rand.intRangeLessThan(usize, 0, alpha.len)];
+        }
+        const s = buf[0..n];
+        _ = hasQueryTokenParam(s);
+        _ = stripQuery(s);
+        _ = isJsonContentType(s);
+        _ = acceptContains(s, "text/event-stream");
+        _ = validateHost(&cfg, s, .@"HTTP/1.1");
+        _ = validateHost(&cfg, s, .@"HTTP/1.0");
+        _ = validateOrigin(&cfg, s);
+        _ = parseLastEventId(s) catch {};
+    }
+
+    // Specific RFC 9110 Accept edge cases.
+    try std.testing.expect(acceptContains("application/json, text/event-stream; q=0.5", "text/event-stream"));
+    try std.testing.expect(!acceptContains("text/event-stream; q=0", "text/event-stream"));
+    try std.testing.expect(!acceptContains("text/event-stream;q=0.000", "text/event-stream"));
+    try std.testing.expect(!acceptContains("text/event-stream2", "text/event-stream"));
+    try std.testing.expect(acceptContains("text/event-stream; q=0, text/event-stream; q=0.1", "text/event-stream"));
 }

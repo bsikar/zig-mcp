@@ -197,9 +197,11 @@ pub fn parseValueOwned(
     input: []const u8,
     limits: ParseLimits,
 ) ParseError!Parsed(std.json.Value) {
+    if (input.len > limits.max_bytes) return error.PayloadTooLarge;
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const val = try parseValueBounded(arena.allocator(), input, limits);
+    const owned_input = try arena.allocator().dupe(u8, input);
+    const val = try parseValueBounded(arena.allocator(), owned_input, limits);
     return .{ .arena = arena, .value = val };
 }
 
@@ -217,19 +219,20 @@ pub fn parseMessageFromValue(val: std.json.Value) ParseError!Message {
         if (obj.contains("result") or obj.contains("error")) return error.InvalidJsonRpc;
         const params = obj.get("params");
         if (params) |p| {
-            if (p != .object and p != .array and p != .null) return error.InvalidJsonRpc;
+            // JSON-RPC 2.0 Section 4.2: params, if present, MUST be a Structured value (Object or Array).
+            if (p != .object and p != .array) return error.InvalidJsonRpc;
         }
         if (obj.get("id")) |id_val| {
             const id = Id.fromJsonValue(id_val) orelse return error.InvalidJsonRpc;
             return .{ .request = .{
                 .id = id,
                 .method = method_val.string,
-                .params = if (params) |p| (if (p == .null) null else p) else null,
+                .params = params,
             } };
         }
         return .{ .notification = .{
             .method = method_val.string,
-            .params = if (params) |p| (if (p == .null) null else p) else null,
+            .params = params,
         } };
     }
 
@@ -282,77 +285,227 @@ pub fn parseMessageOwned(
     input: []const u8,
     limits: ParseLimits,
 ) ParseError!Parsed(Message) {
+    if (input.len > limits.max_bytes) return error.PayloadTooLarge;
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const msg = try parseMessageBounded(arena.allocator(), input, limits);
+    const owned_input = try arena.allocator().dupe(u8, input);
+    const msg = try parseMessageBounded(arena.allocator(), owned_input, limits);
     return .{ .arena = arena, .value = msg };
 }
 
-/// Returns true iff `raw_input` is a top-level JSON object with a string `"method"`
-/// equal to `expected_method` (handling JSON escapes such as `"tools\/call"`) and
-/// a string or numeric `"id"` field (i.e. a JSON-RPC request, not a notification).
+fn skipValueBounded(scanner: *std.json.Scanner, max_depth: usize, tokens_remaining: *usize) bool {
+    var depth: usize = 0;
+    while (true) {
+        if (tokens_remaining.* == 0) return false;
+        tokens_remaining.* -= 1;
+        const tok = scanner.next() catch return false;
+        switch (tok) {
+            .object_begin, .array_begin => {
+                if (depth >= max_depth) return false;
+                depth += 1;
+            },
+            .object_end, .array_end => {
+                if (depth == 0) return false;
+                depth -= 1;
+                if (depth == 0) return true;
+            },
+            .string,
+            .number,
+            .true,
+            .false,
+            .null,
+            => {
+                if (depth == 0) return true;
+            },
+            .partial_string,
+            .partial_string_escaped_1,
+            .partial_string_escaped_2,
+            .partial_string_escaped_3,
+            .partial_string_escaped_4,
+            .partial_number,
+            => {},
+            else => return false,
+        }
+    }
+}
+
+/// If `raw_input` is a valid top-level JSON-RPC 2.0 request object whose final `"method"`
+/// equals `expected_method` (respecting JSON escapes and duplicate keys via last-key-wins)
+/// and has a valid string or integer `"id"`, returns an owned copy of that `Id` (caller must
+/// call `id.free(gpa)`). Returns `null` otherwise or if parse bounds are exceeded.
+pub fn extractRequestIdForMethod(
+    gpa: std.mem.Allocator,
+    raw_input: []const u8,
+    expected_method: []const u8,
+    limits: ParseLimits,
+) ?Id {
+    if (raw_input.len > limits.max_bytes) return null;
+    const max_token_len: usize = 256;
+    const max_scan_depth: usize = limits.max_depth;
+    var tokens_remaining: usize = @max(limits.max_array_items *| 4, 16384);
+
+    var scanner = std.json.Scanner.initCompleteInput(gpa, raw_input);
+    defer scanner.deinit();
+
+    const first = scanner.next() catch return null;
+    if (first != .object_begin) return null;
+
+    var jsonrpc_ok = false;
+    var matched_method = false;
+    var has_result_or_error = false;
+    var key_count: usize = 0;
+    var last_id: ?Id = null;
+    var keep_id = false;
+    defer if (!keep_id) {
+        if (last_id) |id| id.free(gpa);
+    };
+
+    while (true) {
+        const key_tt = scanner.peekNextTokenType() catch return null;
+        if (key_tt == .object_end) {
+            _ = scanner.next() catch return null;
+            const eof = scanner.next() catch return null;
+            if (eof != .end_of_document) return null;
+            if (jsonrpc_ok and matched_method and !has_result_or_error) {
+                if (last_id) |id| {
+                    keep_id = true;
+                    return id;
+                }
+            }
+            return null;
+        }
+        if (key_tt != .string) return null;
+        if (key_count >= limits.max_keys) return null;
+        key_count += 1;
+
+        const key_tok = scanner.nextAllocMax(gpa, .alloc_if_needed, max_token_len) catch |err| switch (err) {
+            error.ValueTooLong => {
+                // Key is longer than any JSON-RPC top-level field name; skip its key and value.
+                if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
+                if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
+                continue;
+            },
+            else => return null,
+        };
+        const key_kind: enum { other, jsonrpc, method, id, result_or_error } = switch (key_tok) {
+            .string => |s| if (std.mem.eql(u8, s, "jsonrpc"))
+                .jsonrpc
+            else if (std.mem.eql(u8, s, "method"))
+                .method
+            else if (std.mem.eql(u8, s, "id"))
+                .id
+            else if (std.mem.eql(u8, s, "result") or std.mem.eql(u8, s, "error"))
+                .result_or_error
+            else
+                .other,
+            .allocated_string => |s| blk: {
+                defer gpa.free(s);
+                break :blk if (std.mem.eql(u8, s, "jsonrpc"))
+                    .jsonrpc
+                else if (std.mem.eql(u8, s, "method"))
+                    .method
+                else if (std.mem.eql(u8, s, "id"))
+                    .id
+                else if (std.mem.eql(u8, s, "result") or std.mem.eql(u8, s, "error"))
+                    .result_or_error
+                else
+                    .other;
+            },
+            else => return null,
+        };
+
+        switch (key_kind) {
+            .jsonrpc => {
+                const val_tt = scanner.peekNextTokenType() catch return null;
+                if (val_tt == .string) {
+                    const val_tok = scanner.nextAllocMax(gpa, .alloc_if_needed, max_token_len) catch return null;
+                    jsonrpc_ok = switch (val_tok) {
+                        .string => |s| std.mem.eql(u8, s, VERSION),
+                        .allocated_string => |s| blk: {
+                            defer gpa.free(s);
+                            break :blk std.mem.eql(u8, s, VERSION);
+                        },
+                        else => false,
+                    };
+                } else {
+                    jsonrpc_ok = false;
+                    if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
+                }
+            },
+            .method => {
+                const val_tt = scanner.peekNextTokenType() catch return null;
+                if (val_tt == .string) {
+                    const val_tok = scanner.nextAllocMax(gpa, .alloc_if_needed, @max(expected_method.len, max_token_len)) catch |err| switch (err) {
+                        error.ValueTooLong => {
+                            matched_method = false;
+                            if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
+                            continue;
+                        },
+                        else => return null,
+                    };
+                    matched_method = switch (val_tok) {
+                        .string => |s| std.mem.eql(u8, s, expected_method),
+                        .allocated_string => |s| blk: {
+                            defer gpa.free(s);
+                            break :blk std.mem.eql(u8, s, expected_method);
+                        },
+                        else => false,
+                    };
+                } else {
+                    matched_method = false;
+                    if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
+                }
+            },
+            .id => {
+                if (last_id) |old| {
+                    old.free(gpa);
+                    last_id = null;
+                }
+                const val_tt = scanner.peekNextTokenType() catch return null;
+                if (val_tt == .string) {
+                    const val_tok = scanner.nextAllocMax(gpa, .alloc_if_needed, limits.max_bytes) catch return null;
+                    last_id = switch (val_tok) {
+                        .string => |s| .{ .str = gpa.dupe(u8, s) catch return null },
+                        .allocated_string => |s| .{ .str = s },
+                        else => null,
+                    };
+                } else if (val_tt == .number) {
+                    const val_tok = scanner.nextAllocMax(gpa, .alloc_if_needed, 64) catch return null;
+                    const num_val = switch (val_tok) {
+                        .number => |n| std.json.Value.parseFromNumberSlice(n),
+                        .allocated_number => |n| blk: {
+                            defer gpa.free(n);
+                            break :blk std.json.Value.parseFromNumberSlice(n);
+                        },
+                        else => return null,
+                    };
+                    last_id = Id.fromJsonValue(num_val);
+                } else {
+                    if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
+                }
+            },
+            .result_or_error => {
+                has_result_or_error = true;
+                if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
+            },
+            .other => {
+                if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
+            },
+        }
+    }
+}
+
+/// Returns true iff `raw_input` is a valid top-level JSON-RPC 2.0 request object
+/// with a final `"method"` equal to `expected_method` (handling JSON escapes such
+/// as `"tools\/call"` and duplicate keys via last-key-wins) and a valid string or
+/// integer `"id"` field. Bounded against deep nesting and oversized tokens so hostile
+/// payloads fall back to the synchronous bounded parser without spawning worker threads.
 pub fn isRequestMethod(
     gpa: std.mem.Allocator,
     raw_input: []const u8,
     expected_method: []const u8,
 ) bool {
-    var scanner = std.json.Scanner.initCompleteInput(gpa, raw_input);
-    defer scanner.deinit();
-
-    const first = scanner.next() catch return false;
-    if (first != .object_begin) return false;
-
-    var matched_method = false;
-    var has_id = false;
-
-    while (true) {
-        const key_tt = scanner.peekNextTokenType() catch return false;
-        if (key_tt == .object_end) return matched_method and has_id;
-        if (key_tt != .string) return false;
-
-        const key_tok = scanner.nextAlloc(gpa, .alloc_if_needed) catch return false;
-        const key_kind: enum { other, method, id } = switch (key_tok) {
-            .string => |s| if (std.mem.eql(u8, s, "method"))
-                .method
-            else if (std.mem.eql(u8, s, "id"))
-                .id
-            else
-                .other,
-            .allocated_string => |s| blk: {
-                defer gpa.free(s);
-                break :blk if (std.mem.eql(u8, s, "method"))
-                    .method
-                else if (std.mem.eql(u8, s, "id"))
-                    .id
-                else
-                    .other;
-            },
-            else => return false,
-        };
-
-        switch (key_kind) {
-            .method => {
-                const val_tt = scanner.peekNextTokenType() catch return false;
-                if (val_tt != .string) return false;
-                const val_tok = scanner.nextAlloc(gpa, .alloc_if_needed) catch return false;
-                matched_method = switch (val_tok) {
-                    .string => |s| std.mem.eql(u8, s, expected_method),
-                    .allocated_string => |s| blk: {
-                        defer gpa.free(s);
-                        break :blk std.mem.eql(u8, s, expected_method);
-                    },
-                    else => return false,
-                };
-            },
-            .id => {
-                const val_tt = scanner.peekNextTokenType() catch return false;
-                has_id = (val_tt == .string or val_tt == .number);
-                scanner.skipValue() catch return false;
-            },
-            .other => {
-                scanner.skipValue() catch return false;
-            },
-        }
-        if (matched_method and has_id) return true;
-    }
+    const id = extractRequestIdForMethod(gpa, raw_input, expected_method, .{}) orelse return false;
+    id.free(gpa);
+    return true;
 }
