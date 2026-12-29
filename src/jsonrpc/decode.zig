@@ -97,9 +97,13 @@ fn validateFieldConstraints(comptime Parent: type, comptime field_name: []const 
 
     if (comptime @hasField(FM, "minimum")) {
         switch (@typeInfo(V)) {
-            .int => {
+            .int => |int_info| {
                 if (comptime @typeInfo(@TypeOf(fm.minimum)) == .float or @typeInfo(@TypeOf(fm.minimum)) == .comptime_float) {
                     if (@as(f64, @floatFromInt(value)) < @as(f64, fm.minimum)) return error.InvalidParams;
+                } else if (comptime int_info.signedness == .unsigned and int_info.bits > 64) {
+                    if (comptime fm.minimum > 0) {
+                        if (@as(u128, value) < @as(u128, fm.minimum)) return error.InvalidParams;
+                    }
                 } else {
                     if (@as(i128, value) < @as(i128, fm.minimum)) return error.InvalidParams;
                 }
@@ -112,9 +116,12 @@ fn validateFieldConstraints(comptime Parent: type, comptime field_name: []const 
     }
     if (comptime @hasField(FM, "maximum")) {
         switch (@typeInfo(V)) {
-            .int => {
+            .int => |int_info| {
                 if (comptime @typeInfo(@TypeOf(fm.maximum)) == .float or @typeInfo(@TypeOf(fm.maximum)) == .comptime_float) {
                     if (@as(f64, @floatFromInt(value)) > @as(f64, fm.maximum)) return error.InvalidParams;
+                } else if (comptime int_info.signedness == .unsigned and int_info.bits > 64) {
+                    if (comptime fm.maximum < 0) return error.InvalidParams;
+                    if (@as(u128, value) > @as(u128, fm.maximum)) return error.InvalidParams;
                 } else {
                     if (@as(i128, value) > @as(i128, fm.maximum)) return error.InvalidParams;
                 }
@@ -135,6 +142,74 @@ fn validateFieldConstraints(comptime Parent: type, comptime field_name: []const 
                 if (str_len > @as(usize, fm.max_length)) return error.InvalidParams;
             }
         }
+    }
+}
+
+fn canFreeRecursively(comptime T: type) bool {
+    if (T == std.json.Value or T == void) return false;
+    return switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum" => false,
+        .optional => |opt| canFreeRecursively(opt.child),
+        .pointer => |ptr| ptr.size == .slice,
+        .array => |arr| canFreeRecursively(arr.child),
+        .@"struct" => |st| blk: {
+            var any_alloc = false;
+            for (st.field_types, st.field_attrs) |ftype, fattr| {
+                if (canFreeRecursively(ftype)) {
+                    // If a pointer-owning field has a non-null comptime default, we cannot tell
+                    // after struct construction whether the slice came from static memory or heap.
+                    if (fattr.defaultValue(ftype)) |def_val| {
+                        if (@typeInfo(ftype) != .optional or def_val != null) break :blk false;
+                    }
+                    any_alloc = true;
+                }
+            }
+            break :blk any_alloc;
+        },
+        .@"union" => |un| blk: {
+            for (un.field_types) |ftype| {
+                if (canFreeRecursively(ftype)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn freeDecodedValue(comptime T: type, allocator: std.mem.Allocator, val: T) void {
+    if (comptime !canFreeRecursively(T)) return;
+    switch (@typeInfo(T)) {
+        .optional => |opt| {
+            if (val) |inner| freeDecodedValue(opt.child, allocator, inner);
+        },
+        .pointer => |ptr| {
+            if (ptr.size == .slice) {
+                if (comptime ptr.child != u8 and canFreeRecursively(ptr.child)) {
+                    for (val) |item| freeDecodedValue(ptr.child, allocator, item);
+                }
+                allocator.free(val);
+            }
+        },
+        .array => |arr| {
+            for (val) |item| freeDecodedValue(arr.child, allocator, item);
+        },
+        .@"struct" => |st| {
+            inline for (st.field_names, st.field_types) |fname, ftype| {
+                if (comptime canFreeRecursively(ftype)) {
+                    freeDecodedValue(ftype, allocator, @field(val, fname));
+                }
+            }
+        },
+        .@"union" => |un| {
+            switch (val) {
+                inline else => |payload, tag| {
+                    const FType = @FieldType(T, @tagName(tag));
+                    _ = un;
+                    freeDecodedValue(FType, allocator, payload);
+                },
+            }
+        },
+        else => {},
     }
 }
 
@@ -194,8 +269,8 @@ fn decodeValueWithHint(
                 const slice = try allocator.alloc(ptr.child, val.array.items.len);
                 var initialized: usize = 0;
                 errdefer {
-                    if (comptime ptr.child == []const u8 or ptr.child == []u8) {
-                        for (slice[0..initialized]) |s| allocator.free(s);
+                    if (comptime canFreeRecursively(ptr.child)) {
+                        for (slice[0..initialized]) |item| freeDecodedValue(ptr.child, allocator, item);
                     }
                     allocator.free(slice);
                 }
@@ -210,8 +285,15 @@ fn decodeValueWithHint(
         .array => |arr| {
             if (val != .array or val.array.items.len != arr.len) return error.InvalidParams;
             var out: T = undefined;
+            var initialized: usize = 0;
+            errdefer {
+                if (comptime canFreeRecursively(arr.child)) {
+                    for (out[0..initialized]) |item| freeDecodedValue(arr.child, allocator, item);
+                }
+            }
             for (val.array.items, 0..) |item, i| {
                 out[i] = try decodeValueWithHint(arr.child, allocator, item, false);
+                initialized = i + 1;
             }
             return out;
         },
@@ -227,7 +309,15 @@ fn decodeValueWithHint(
                 }
             }
             var result: T = undefined;
-            inline for (st.field_names, st.field_types, st.field_attrs) |fname, ftype, fattr| {
+            var decoded_from_json: [st.field_names.len]bool = @splat(false);
+            errdefer {
+                inline for (st.field_names, st.field_types, 0..) |fname, ftype, idx| {
+                    if (decoded_from_json[idx] and comptime canFreeRecursively(ftype)) {
+                        freeDecodedValue(ftype, allocator, @field(result, fname));
+                    }
+                }
+            }
+            inline for (st.field_names, st.field_types, st.field_attrs, 0..) |fname, ftype, fattr, idx| {
                 const hex_hint = comptime fieldAllowsHexInt(T, fname);
                 if (obj.get(fname)) |fv| {
                     if (comptime isStringFieldType(ftype)) {
@@ -236,10 +326,11 @@ fn decodeValueWithHint(
                         }
                     }
                     const decoded_val = try decodeValueWithHint(ftype, allocator, fv, hex_hint);
+                    @field(result, fname) = decoded_val;
+                    decoded_from_json[idx] = true;
                     if (comptime !isStringFieldType(ftype)) {
                         try validateFieldConstraints(T, fname, decoded_val);
                     }
-                    @field(result, fname) = decoded_val;
                 } else if (fattr.defaultValue(ftype)) |def_val| {
                     try validateFieldConstraints(T, fname, def_val);
                     @field(result, fname) = def_val;

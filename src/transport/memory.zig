@@ -1,5 +1,6 @@
 const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
+const cancel_mod = @import("../cancel.zig");
 const router_mod = @import("../router.zig");
 const server_mod = @import("../server.zig");
 const ThreadReaper = @import("thread_reaper.zig").ThreadReaper;
@@ -17,6 +18,7 @@ pub const MemoryTransport = struct {
 
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     reaped_workers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    max_concurrent_tool_calls: usize = 64,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!*MemoryTransport {
         const self = try gpa.create(MemoryTransport);
@@ -90,26 +92,23 @@ pub const MemoryTransport = struct {
         raw_msg: []u8,
         principal: ?[]const u8,
         done: *std.atomic.Value(bool),
+        cancel_tok: cancel_mod.CancelToken,
     };
 
     fn workerMain(args: WorkerArgs) void {
         defer args.done.store(true, .release);
+        defer args.server.cancel_registry.unregisterToken(args.transport.io, args.cancel_tok);
         defer args.transport.gpa.free(args.raw_msg);
         const maybe_resp = args.server.handleMessage(args.raw_msg, .{
             .principal = args.principal,
             .sink = args.transport.notificationSink(),
+            .pre_registered_cancel = args.cancel_tok,
         }) catch return;
         if (maybe_resp) |resp| {
             defer args.transport.gpa.free(resp);
             // Client may have closed the transport while this worker was running.
             args.transport.sendToClient(resp) catch {};
         }
-    }
-
-    fn shouldRunAsync(self: *const MemoryTransport, raw_msg: []const u8) bool {
-        // Dispatch `tools/call` on a worker thread so `notifications/cancelled`
-        // arriving on the transport thread takes effect immediately.
-        return jsonrpc.isRequestMethod(self.gpa, raw_msg, "tools/call");
     }
 
     fn handleSync(self: *MemoryTransport, server: *server_mod.Server, raw_msg: []u8, principal: ?[]const u8) !void {
@@ -127,7 +126,12 @@ pub const MemoryTransport = struct {
     /// Runs the MCP server loop on this transport until `c2s` is closed.
     pub fn serve(self: *MemoryTransport, server: *server_mod.Server, principal: ?[]const u8) !void {
         var workers = ThreadReaper.init(self.gpa, &self.reaped_workers);
-        defer workers.deinit();
+        defer {
+            if (self.closed.load(.acquire)) {
+                server.cancelSession(null, "transport closed");
+            }
+            workers.deinit();
+        }
 
         while (true) {
             workers.reapFinished();
@@ -136,20 +140,31 @@ pub const MemoryTransport = struct {
             };
             workers.reapFinished();
 
-            if (self.shouldRunAsync(raw_msg)) {
+            const async_req_id = if (workers.activeCount() < self.max_concurrent_tool_calls)
+                jsonrpc.extractRequestIdForMethod(self.gpa, raw_msg, "tools/call", server.config.parse_limits)
+            else
+                null;
+            if (async_req_id) |req_id| {
+                defer req_id.free(self.gpa);
                 var spawned = false;
-                if (workers.prepare()) |done| {
-                    if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
-                        .transport = self,
-                        .server = server,
-                        .raw_msg = raw_msg,
-                        .principal = principal,
-                        .done = done,
-                    }})) |thread| {
-                        workers.commit(thread, done);
-                        spawned = true;
+                if (server.cancel_registry.register(self.io, null, req_id)) |cancel_tok| {
+                    if (workers.prepare()) |done| {
+                        if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
+                            .transport = self,
+                            .server = server,
+                            .raw_msg = raw_msg,
+                            .principal = principal,
+                            .done = done,
+                            .cancel_tok = cancel_tok,
+                        }})) |thread| {
+                            workers.commit(thread, done);
+                            spawned = true;
+                        } else |_| {
+                            workers.abort(done);
+                            server.cancel_registry.unregisterToken(self.io, cancel_tok);
+                        }
                     } else |_| {
-                        workers.abort(done);
+                        server.cancel_registry.unregisterToken(self.io, cancel_tok);
                     }
                 } else |_| {}
                 if (!spawned) {

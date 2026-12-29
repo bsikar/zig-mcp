@@ -30,6 +30,8 @@ pub const Implementation = struct {
     name: []const u8,
     version: []const u8,
     title: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    websiteUrl: ?[]const u8 = null,
 
     pub const mcp_meta = .{ .additional_properties = true };
 };
@@ -410,6 +412,20 @@ pub const LogLevel = enum(u8) {
         return std.meta.stringToEnum(LogLevel, s);
     }
 
+    pub fn fromByte(raw: u8) LogLevel {
+        return switch (raw) {
+            @backingInt(LogLevel.debug) => .debug,
+            @backingInt(LogLevel.info) => .info,
+            @backingInt(LogLevel.notice) => .notice,
+            @backingInt(LogLevel.warning) => .warning,
+            @backingInt(LogLevel.@"error") => .@"error",
+            @backingInt(LogLevel.critical) => .critical,
+            @backingInt(LogLevel.alert) => .alert,
+            @backingInt(LogLevel.emergency) => .emergency,
+            else => .info,
+        };
+    }
+
     pub fn shouldEmit(current_min: LogLevel, msg_level: LogLevel) bool {
         return @backingInt(msg_level) >= @backingInt(current_min);
     }
@@ -452,9 +468,112 @@ pub const UriTemplateParam = struct {
     value: []const u8,
 };
 
-/// Matches an RFC 6570 Level 1/2 URI template (e.g. `ra8://core/{core}/periph/{block}` or
-/// `{+path}` reserved expansion) against a concrete `uri`, returning captured key/value pairs.
-/// Returns `null` if `uri` does not match `template`.
+fn matchUriTemplateStep(
+    allocator: std.mem.Allocator,
+    template: []const u8,
+    uri: []const u8,
+    ti_in: usize,
+    ui_in: usize,
+    params: *std.ArrayList(UriTemplateParam),
+    steps_remaining: *usize,
+) std.mem.Allocator.Error!bool {
+    var ti = ti_in;
+    var ui = ui_in;
+
+    while (ti < template.len) {
+        if (steps_remaining.* == 0) return false;
+        steps_remaining.* -= 1;
+
+        if (template[ti] == '{') {
+            const close = std.mem.indexOfScalarPos(u8, template, ti + 1, '}') orelse return false;
+            var expr = template[ti + 1 .. close];
+            if (expr.len == 0) return false;
+
+            var allow_slash = false;
+            var require_hash = false;
+            if (expr[0] == '+') {
+                allow_slash = true;
+                expr = expr[1..];
+            } else if (expr[0] == '#') {
+                allow_slash = true;
+                require_hash = true;
+                expr = expr[1..];
+            }
+            if (expr.len == 0) return false;
+            if (std.mem.indexOfAny(u8, expr, "{} \t\r\n") != null) return false;
+
+            if (require_hash) {
+                if (ui >= uri.len or uri[ui] != '#') return false;
+                ui += 1;
+            }
+
+            const next_ti = close + 1;
+            const next_lit_end = std.mem.indexOfScalarPos(u8, template, next_ti, '{') orelse template.len;
+            const next_lit = template[next_ti..next_lit_end];
+
+            if (next_lit.len == 0) {
+                if (next_ti != template.len) return false;
+                const captured = uri[ui..];
+                if (captured.len == 0) return false;
+                if (!allow_slash and std.mem.indexOfScalar(u8, captured, '/') != null) return false;
+                try params.append(allocator, .{ .name = expr, .value = captured });
+                return true;
+            }
+
+            if (next_lit_end == template.len) {
+                if (!std.mem.endsWith(u8, uri[ui..], next_lit)) return false;
+                const val_end = uri.len - next_lit.len;
+                const captured = uri[ui..val_end];
+                if (captured.len == 0) return false;
+                if (!allow_slash and std.mem.indexOfScalar(u8, captured, '/') != null) return false;
+                try params.append(allocator, .{ .name = expr, .value = captured });
+                return true;
+            }
+
+            // Bounded backtracking over occurrences of `next_lit` in `uri[ui..]` so reserved
+            // expansions like `{+dir}/sub/{file}` match even when `/sub/` occurs inside `dir`.
+            const saved_len = params.items.len;
+            var search_pos = ui;
+            while (std.mem.indexOfPos(u8, uri, search_pos, next_lit)) |pos| {
+                const captured = uri[ui..pos];
+                if (captured.len > 0) {
+                    if (!allow_slash and std.mem.indexOfScalar(u8, captured, '/') != null) {
+                        return false;
+                    }
+                    try params.append(allocator, .{ .name = expr, .value = captured });
+                    if (try matchUriTemplateStep(
+                        allocator,
+                        template,
+                        uri,
+                        next_lit_end,
+                        pos + next_lit.len,
+                        params,
+                        steps_remaining,
+                    )) {
+                        return true;
+                    }
+                    params.items.len = saved_len;
+                }
+                if (!allow_slash and std.mem.indexOfScalar(u8, uri[ui .. pos + 1], '/') != null) {
+                    return false;
+                }
+                if (pos + 1 > uri.len) break;
+                search_pos = pos + 1;
+            }
+            return false;
+        } else {
+            if (ui >= uri.len or template[ti] != uri[ui]) return false;
+            ti += 1;
+            ui += 1;
+        }
+    }
+
+    return ui == uri.len;
+}
+
+/// Matches an RFC 6570 Level 1/2 URI template (e.g. `ra8://core/{core}/periph/{block}`,
+/// `{+path}` reserved expansion, or `{#frag}` fragment expansion) against a concrete `uri`,
+/// returning captured key/value pairs. Returns `null` if `uri` does not match `template`.
 pub fn matchUriTemplate(
     allocator: std.mem.Allocator,
     template: []const u8,
@@ -464,48 +583,10 @@ pub fn matchUriTemplate(
     var matched = false;
     defer if (!matched) params.deinit(allocator);
 
-    var ti: usize = 0;
-    var ui: usize = 0;
-
-    while (ti < template.len) {
-        if (template[ti] == '{') {
-            const close = std.mem.indexOfScalarPos(u8, template, ti + 1, '}') orelse return null;
-            var expr = template[ti + 1 .. close];
-            if (expr.len == 0) return null;
-
-            var allow_slash = false;
-            if (expr[0] == '+' or expr[0] == '#') {
-                allow_slash = true;
-                expr = expr[1..];
-            }
-            if (expr.len == 0) return null;
-
-            const next_ti = close + 1;
-            const next_lit_end = std.mem.indexOfScalarPos(u8, template, next_ti, '{') orelse template.len;
-            const next_lit = template[next_ti..next_lit_end];
-
-            const val_end: usize = if (next_lit.len == 0)
-                uri.len
-            else
-                std.mem.indexOfPos(u8, uri, ui, next_lit) orelse return null;
-
-            const captured = uri[ui..val_end];
-            if (captured.len == 0) return null;
-            if (!allow_slash and std.mem.indexOfScalar(u8, captured, '/') != null) {
-                return null;
-            }
-
-            try params.append(allocator, .{ .name = expr, .value = captured });
-            ti = next_ti;
-            ui = val_end;
-        } else {
-            if (ui >= uri.len or template[ti] != uri[ui]) return null;
-            ti += 1;
-            ui += 1;
-        }
+    var steps_remaining: usize = 4096;
+    if (!try matchUriTemplateStep(allocator, template, uri, 0, 0, &params, &steps_remaining)) {
+        return null;
     }
-
-    if (ui != uri.len) return null;
     const owned = try params.toOwnedSlice(allocator);
     matched = true;
     return owned;

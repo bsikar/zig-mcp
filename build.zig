@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
         "tests/streamable_http_security.zig",
         "tests/streamable_http_sessions.zig",
         "tests/hardening_audit.zig",
+        "tests/conformance_fuzz.zig",
     };
 
     for (suite_files) |file_path| {

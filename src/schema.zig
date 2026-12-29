@@ -28,7 +28,9 @@ pub fn verifyMeta(comptime T: type) void {
         } else if (comptime std.mem.eql(u8, mf_name, "title")) {
             // valid
         } else if (comptime std.mem.eql(u8, mf_name, "additional_properties")) {
-            // valid
+            if (@TypeOf(meta.additional_properties) != bool) {
+                @compileError("zig-mcp: mcp_meta.additional_properties on " ++ @typeName(T) ++ " must be a bool");
+            }
         } else if (comptime std.mem.eql(u8, mf_name, "fields")) {
             const fields_meta = meta.fields;
             const FieldsT = @TypeOf(fields_meta);
@@ -57,6 +59,50 @@ pub fn verifyMeta(comptime T: type) void {
                         std.mem.eql(u8, fk_name, "pattern"));
                     if (!ok) {
                         @compileError("zig-mcp: unsupported mcp_meta field attribute '" ++ fk_name ++ "' on " ++ @typeName(T) ++ "." ++ fm_name);
+                    }
+                }
+                if (@hasField(FMetaT, "min_length")) {
+                    const ml_info = @typeInfo(@TypeOf(fmeta.min_length));
+                    if (ml_info != .int and ml_info != .comptime_int) {
+                        @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ ".min_length must be an integer");
+                    }
+                    if (fmeta.min_length < 0) {
+                        @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ ".min_length must be non-negative");
+                    }
+                }
+                if (@hasField(FMetaT, "max_length")) {
+                    const xl_info = @typeInfo(@TypeOf(fmeta.max_length));
+                    if (xl_info != .int and xl_info != .comptime_int) {
+                        @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ ".max_length must be an integer");
+                    }
+                    if (fmeta.max_length < 0) {
+                        @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ ".max_length must be non-negative");
+                    }
+                }
+                if (@hasField(FMetaT, "min_length") and @hasField(FMetaT, "max_length")) {
+                    if (fmeta.min_length > fmeta.max_length) {
+                        @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ " has min_length > max_length");
+                    }
+                }
+                if (@hasField(FMetaT, "minimum") and @hasField(FMetaT, "maximum")) {
+                    if (fmeta.minimum > fmeta.maximum) {
+                        @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ " has minimum > maximum");
+                    }
+                }
+                const RawFieldT = @FieldType(T, fm_name);
+                const BaseFieldT = if (@typeInfo(RawFieldT) == .optional) @typeInfo(RawFieldT).optional.child else RawFieldT;
+                if (@typeInfo(BaseFieldT) == .int) {
+                    const int_min = std.math.minInt(BaseFieldT);
+                    const int_max = std.math.maxInt(BaseFieldT);
+                    if (@hasField(FMetaT, "minimum")) {
+                        if (fmeta.minimum < int_min or fmeta.minimum > int_max) {
+                            @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ ".minimum is outside the representable range of " ++ @typeName(BaseFieldT));
+                        }
+                    }
+                    if (@hasField(FMetaT, "maximum")) {
+                        if (fmeta.maximum < int_min or fmeta.maximum > int_max) {
+                            @compileError("zig-mcp: mcp_meta.fields." ++ fm_name ++ ".maximum is outside the representable range of " ++ @typeName(BaseFieldT));
+                        }
                     }
                 }
             }
@@ -95,7 +141,12 @@ fn comptimeFormatValue(comptime v: anytype) []const u8 {
         return switch (@typeInfo(T)) {
             .bool => if (v) "true" else "false",
             .int, .comptime_int => std.fmt.comptimePrint("{d}", .{v}),
-            .float, .comptime_float => std.fmt.comptimePrint("{d}", .{v}),
+            .float, .comptime_float => blk: {
+                if (!std.math.isFinite(@as(f64, v))) {
+                    @compileError("zig-mcp: non-finite float value is not valid in JSON Schema");
+                }
+                break :blk std.fmt.comptimePrint("{d}", .{v});
+            },
             .@"enum", .enum_literal => comptimeEscapeJsonString(@tagName(v)),
             .optional => if (v) |inner| comptimeFormatValue(inner) else "null",
             .pointer => |ptr| blk: {
@@ -186,7 +237,35 @@ fn fieldMetaHasKey(comptime Parent: type, comptime field_name: []const u8, compt
     return @hasField(@TypeOf(fm), key);
 }
 
-fn generateSchemaInner(comptime T: type, comptime depth: usize, comptime include_dollar_schema: bool, comptime extra_kv: []const u8, comptime omit_int_bounds: struct { min: bool = false, max: bool = false }) []const u8 {
+fn fieldMetaHasHexFormat(comptime Parent: type, comptime field_name: []const u8) bool {
+    if (!@hasDecl(Parent, "mcp_meta")) return false;
+    const meta = Parent.mcp_meta;
+    const MetaT = @TypeOf(meta);
+    if (!@hasField(MetaT, "fields")) return false;
+    const FieldsT = @TypeOf(meta.fields);
+    if (!@hasField(FieldsT, field_name)) return false;
+    const fm = @field(meta.fields, field_name);
+    const FM = @TypeOf(fm);
+    if (!@hasField(FM, "format")) return false;
+    const fmt = comptimeFormatTagOrString(fm.format);
+    return std.mem.eql(u8, fmt, "hex_or_u32") or std.mem.eql(u8, fmt, "hex_or_u64");
+}
+
+const SchemaFieldHints = struct {
+    omit_min: bool = false,
+    omit_max: bool = false,
+    omit_title: bool = false,
+    omit_description: bool = false,
+    hex_int_string: bool = false,
+};
+
+fn generateSchemaInner(
+    comptime T: type,
+    comptime depth: usize,
+    comptime include_dollar_schema: bool,
+    comptime extra_kv: []const u8,
+    comptime hints: SchemaFieldHints,
+) []const u8 {
     comptime {
         if (depth > max_schema_depth) {
             @compileError("zig-mcp: schema nesting depth exceeded max_schema_depth (" ++ std.fmt.comptimePrint("{d}", .{max_schema_depth}) ++ ") for type " ++ @typeName(T));
@@ -215,21 +294,37 @@ fn generateSchemaInner(comptime T: type, comptime depth: usize, comptime include
         switch (info) {
             .bool => return "{" ++ dollar_prefix ++ "\"type\":\"boolean\"" ++ extra_kv ++ "}",
             .int => |int_info| {
-                var body: []const u8 = dollar_prefix ++ "\"type\":\"integer\"";
+                var int_body: []const u8 = "\"type\":\"integer\"";
                 if (int_info.bits <= 64) {
-                    if (!omit_int_bounds.min) {
+                    if (!hints.omit_min) {
                         const min_val = std.math.minInt(T);
-                        body = body ++ ",\"minimum\":" ++ std.fmt.comptimePrint("{d}", .{min_val});
+                        int_body = int_body ++ ",\"minimum\":" ++ std.fmt.comptimePrint("{d}", .{min_val});
                     }
-                    if (!omit_int_bounds.max) {
+                    if (!hints.omit_max) {
                         const max_val = std.math.maxInt(T);
-                        body = body ++ ",\"maximum\":" ++ std.fmt.comptimePrint("{d}", .{max_val});
+                        int_body = int_body ++ ",\"maximum\":" ++ std.fmt.comptimePrint("{d}", .{max_val});
                     }
                 }
-                return "{" ++ body ++ extra_kv ++ "}";
+                if (hints.hex_int_string) {
+                    const str_pattern = if (int_info.signedness == .signed)
+                        "^(0[xX][0-9a-fA-F]+|-?[0-9]+)$"
+                    else
+                        "^(0[xX][0-9a-fA-F]+|[0-9]+)$";
+                    return "{" ++ dollar_prefix ++ "\"oneOf\":[{" ++ int_body ++ "},{\"type\":\"string\",\"pattern\":" ++ comptimeEscapeJsonString(str_pattern) ++ "}]" ++ extra_kv ++ "}";
+                }
+                return "{" ++ dollar_prefix ++ int_body ++ extra_kv ++ "}";
             },
             .float => return "{" ++ dollar_prefix ++ "\"type\":\"number\"" ++ extra_kv ++ "}",
-            .optional => |opt| return generateSchemaInner(opt.child, depth, include_dollar_schema, extra_kv, omit_int_bounds),
+            .optional => |opt| {
+                const inner = generateSchemaInner(opt.child, depth, false, "", .{
+                    .omit_min = hints.omit_min,
+                    .omit_max = hints.omit_max,
+                    .omit_title = hints.omit_title,
+                    .omit_description = hints.omit_description,
+                    .hex_int_string = hints.hex_int_string,
+                });
+                return "{" ++ dollar_prefix ++ "\"anyOf\":[" ++ inner ++ ",{\"type\":\"null\"}]" ++ extra_kv ++ "}";
+            },
             .@"enum" => |en| {
                 var vals: []const u8 = "";
                 for (en.field_names, 0..) |fname, i| {
@@ -261,10 +356,10 @@ fn generateSchemaInner(comptime T: type, comptime depth: usize, comptime include
                 if (@hasDecl(T, "mcp_meta")) {
                     const meta = T.mcp_meta;
                     const MetaT = @TypeOf(meta);
-                    if (@hasField(MetaT, "title")) {
+                    if (!hints.omit_title and @hasField(MetaT, "title")) {
                         header = header ++ ",\"title\":" ++ comptimeEscapeJsonString(meta.title);
                     }
-                    if (@hasField(MetaT, "description")) {
+                    if (!hints.omit_description and @hasField(MetaT, "description")) {
                         header = header ++ ",\"description\":" ++ comptimeEscapeJsonString(meta.description);
                     }
                     if (@hasField(MetaT, "additional_properties")) {
@@ -293,10 +388,16 @@ fn generateSchemaInner(comptime T: type, comptime depth: usize, comptime include
 
                     const omit_min = fieldMetaHasKey(T, fname, "minimum");
                     const omit_max = fieldMetaHasKey(T, fname, "maximum");
+                    const omit_title = fieldMetaHasKey(T, fname, "title");
+                    const omit_description = fieldMetaHasKey(T, fname, "description");
+                    const hex_int = fieldMetaHasHexFormat(T, fname);
 
                     const f_schema = generateSchemaInner(ftype, depth + 1, false, f_extra, .{
-                        .min = omit_min,
-                        .max = omit_max,
+                        .omit_min = omit_min,
+                        .omit_max = omit_max,
+                        .omit_title = omit_title,
+                        .omit_description = omit_description,
+                        .hex_int_string = hex_int,
                     });
                     props = props ++ comptimeEscapeJsonString(fname) ++ ":" ++ f_schema;
 
@@ -401,7 +502,7 @@ const schema_unit_tests = struct {
                 .len = .{
                     .description = "Number of bytes to read",
                     .minimum = 1,
-                    .maximum = 65536,
+                    .maximum = 65535,
                 },
                 .tag = .{
                     .description = "Optional correlation tag",
@@ -437,18 +538,22 @@ const schema_unit_tests = struct {
 
         const props = (root.get("properties") orelse return error.TestUnexpectedResult).object;
 
-        // `addr`: bounded u32 + mcp_meta format & description
+        // `addr`: hex_or_u32 -> oneOf (bounded u32 integer OR hex/decimal string) + mcp_meta format & description
         const addr = (props.get("addr") orelse return error.TestUnexpectedResult).object;
-        try std.testing.expectEqualStrings("integer", (addr.get("type") orelse return error.TestUnexpectedResult).string);
-        try std.testing.expectEqual(@as(i64, 0), (addr.get("minimum") orelse return error.TestUnexpectedResult).integer);
-        try std.testing.expectEqual(@as(i64, std.math.maxInt(u32)), (addr.get("maximum") orelse return error.TestUnexpectedResult).integer);
+        const addr_one_of = (addr.get("oneOf") orelse return error.TestUnexpectedResult).array.items;
+        try std.testing.expectEqual(@as(usize, 2), addr_one_of.len);
+        const addr_int = addr_one_of[0].object;
+        try std.testing.expectEqualStrings("integer", (addr_int.get("type") orelse return error.TestUnexpectedResult).string);
+        try std.testing.expectEqual(@as(i64, 0), (addr_int.get("minimum") orelse return error.TestUnexpectedResult).integer);
+        try std.testing.expectEqual(@as(i64, std.math.maxInt(u32)), (addr_int.get("maximum") orelse return error.TestUnexpectedResult).integer);
+        try std.testing.expectEqualStrings("string", (addr_one_of[1].object.get("type") orelse return error.TestUnexpectedResult).string);
         try std.testing.expectEqualStrings("hex_or_u32", (addr.get("format") orelse return error.TestUnexpectedResult).string);
         try std.testing.expectEqualStrings("Start address (u32 or 0x hex)", (addr.get("description") orelse return error.TestUnexpectedResult).string);
 
         // `len`: custom minimum/maximum override + default
         const len_prop = (props.get("len") orelse return error.TestUnexpectedResult).object;
         try std.testing.expectEqual(@as(i64, 1), (len_prop.get("minimum") orelse return error.TestUnexpectedResult).integer);
-        try std.testing.expectEqual(@as(i64, 65536), (len_prop.get("maximum") orelse return error.TestUnexpectedResult).integer);
+        try std.testing.expectEqual(@as(i64, 65535), (len_prop.get("maximum") orelse return error.TestUnexpectedResult).integer);
         try std.testing.expectEqual(@as(i64, 64), (len_prop.get("default") orelse return error.TestUnexpectedResult).integer);
 
         // `mode`: enum + default
@@ -457,21 +562,27 @@ const schema_unit_tests = struct {
         try std.testing.expectEqual(@as(usize, 3), (mode_prop.get("enum") orelse return error.TestUnexpectedResult).array.items.len);
         try std.testing.expectEqualStrings("accurate", (mode_prop.get("default") orelse return error.TestUnexpectedResult).string);
 
-        // `tag`: minLength, maxLength, pattern
+        // `tag`: optional (?[]const u8) -> anyOf([string, null]) + minLength, maxLength, pattern
         const tag_prop = (props.get("tag") orelse return error.TestUnexpectedResult).object;
+        const tag_any_of = (tag_prop.get("anyOf") orelse return error.TestUnexpectedResult).array.items;
+        try std.testing.expectEqual(@as(usize, 2), tag_any_of.len);
+        try std.testing.expectEqualStrings("string", (tag_any_of[0].object.get("type") orelse return error.TestUnexpectedResult).string);
+        try std.testing.expectEqualStrings("null", (tag_any_of[1].object.get("type") orelse return error.TestUnexpectedResult).string);
         try std.testing.expectEqual(@as(i64, 1), (tag_prop.get("minLength") orelse return error.TestUnexpectedResult).integer);
         try std.testing.expectEqual(@as(i64, 64), (tag_prop.get("maxLength") orelse return error.TestUnexpectedResult).integer);
         try std.testing.expectEqualStrings("^[a-zA-Z0-9_-]+$", (tag_prop.get("pattern") orelse return error.TestUnexpectedResult).string);
 
-        // `magic`: fixed array [4]u8
+        // `magic`: optional fixed array ?[4]u8 -> anyOf([array(4..4), null])
         const magic_prop = (props.get("magic") orelse return error.TestUnexpectedResult).object;
-        try std.testing.expectEqualStrings("array", (magic_prop.get("type") orelse return error.TestUnexpectedResult).string);
-        try std.testing.expectEqual(@as(i64, 4), (magic_prop.get("minItems") orelse return error.TestUnexpectedResult).integer);
-        try std.testing.expectEqual(@as(i64, 4), (magic_prop.get("maxItems") orelse return error.TestUnexpectedResult).integer);
+        const magic_inner = (magic_prop.get("anyOf") orelse return error.TestUnexpectedResult).array.items[0].object;
+        try std.testing.expectEqualStrings("array", (magic_inner.get("type") orelse return error.TestUnexpectedResult).string);
+        try std.testing.expectEqual(@as(i64, 4), (magic_inner.get("minItems") orelse return error.TestUnexpectedResult).integer);
+        try std.testing.expectEqual(@as(i64, 4), (magic_inner.get("maxItems") orelse return error.TestUnexpectedResult).integer);
 
-        // `action`: tagged union -> oneOf
+        // `action`: optional tagged union ?Action -> anyOf([oneOf(...), null])
         const action_prop = (props.get("action") orelse return error.TestUnexpectedResult).object;
-        const one_of = (action_prop.get("oneOf") orelse return error.TestUnexpectedResult).array.items;
+        const action_inner = (action_prop.get("anyOf") orelse return error.TestUnexpectedResult).array.items[0].object;
+        const one_of = (action_inner.get("oneOf") orelse return error.TestUnexpectedResult).array.items;
         try std.testing.expectEqual(@as(usize, 3), one_of.len);
         try std.testing.expectEqualStrings("halt", (one_of[0].object.get("const") orelse return error.TestUnexpectedResult).string);
     }
