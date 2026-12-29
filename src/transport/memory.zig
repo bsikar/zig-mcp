@@ -2,6 +2,7 @@ const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
 const router_mod = @import("../router.zig");
 const server_mod = @import("../server.zig");
+const ThreadReaper = @import("thread_reaper.zig").ThreadReaper;
 
 /// Deterministic in-memory duplex transport backed by two `std.Io.Queue` channels.
 /// Ideal for sub-second conformance, cancellation, and policy tests.
@@ -83,11 +84,6 @@ pub const MemoryTransport = struct {
         try self.sendToClient(raw_json);
     }
 
-    const WorkerSlot = struct {
-        thread: std.Thread,
-        done: *std.atomic.Value(bool),
-    };
-
     const WorkerArgs = struct {
         transport: *MemoryTransport,
         server: *server_mod.Server,
@@ -105,21 +101,8 @@ pub const MemoryTransport = struct {
         }) catch return;
         if (maybe_resp) |resp| {
             defer args.transport.gpa.free(resp);
+            // Client may have closed the transport while this worker was running.
             args.transport.sendToClient(resp) catch {};
-        }
-    }
-
-    fn reapFinishedWorkers(self: *MemoryTransport, workers: *std.ArrayList(WorkerSlot)) void {
-        var i: usize = 0;
-        while (i < workers.items.len) {
-            if (workers.items[i].done.load(.acquire)) {
-                const slot = workers.swapRemove(i);
-                slot.thread.join();
-                self.gpa.destroy(slot.done);
-                _ = self.reaped_workers.fetchAdd(1, .monotonic);
-            } else {
-                i += 1;
-            }
         }
     }
 
@@ -129,62 +112,51 @@ pub const MemoryTransport = struct {
         return jsonrpc.isRequestMethod(self.gpa, raw_msg, "tools/call");
     }
 
+    fn handleSync(self: *MemoryTransport, server: *server_mod.Server, raw_msg: []u8, principal: ?[]const u8) !void {
+        defer self.gpa.free(raw_msg);
+        if (try server.handleMessage(raw_msg, .{
+            .principal = principal,
+            .sink = self.notificationSink(),
+        })) |resp| {
+            defer self.gpa.free(resp);
+            // Client may have closed the transport before receiving the response.
+            self.sendToClient(resp) catch {};
+        }
+    }
+
     /// Runs the MCP server loop on this transport until `c2s` is closed.
     pub fn serve(self: *MemoryTransport, server: *server_mod.Server, principal: ?[]const u8) !void {
-        var workers: std.ArrayList(WorkerSlot) = .empty;
-        defer {
-            for (workers.items) |slot| {
-                slot.thread.join();
-                self.gpa.destroy(slot.done);
-            }
-            workers.deinit(self.gpa);
-        }
+        var workers = ThreadReaper.init(self.gpa, &self.reaped_workers);
+        defer workers.deinit();
 
         while (true) {
-            self.reapFinishedWorkers(&workers);
+            workers.reapFinished();
             const raw_msg = self.recvFromClient() catch |err| switch (err) {
                 error.Closed, error.Canceled => break,
             };
-            self.reapFinishedWorkers(&workers);
+            workers.reapFinished();
 
             if (self.shouldRunAsync(raw_msg)) {
                 var spawned = false;
-                if (workers.ensureUnusedCapacity(self.gpa, 1)) |_| {
-                    if (self.gpa.create(std.atomic.Value(bool))) |done| {
-                        done.* = std.atomic.Value(bool).init(false);
-                        if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
-                            .transport = self,
-                            .server = server,
-                            .raw_msg = raw_msg,
-                            .principal = principal,
-                            .done = done,
-                        }})) |thread| {
-                            workers.appendAssumeCapacity(.{ .thread = thread, .done = done });
-                            spawned = true;
-                        } else |_| {
-                            self.gpa.destroy(done);
-                        }
-                    } else |_| {}
+                if (workers.prepare()) |done| {
+                    if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
+                        .transport = self,
+                        .server = server,
+                        .raw_msg = raw_msg,
+                        .principal = principal,
+                        .done = done,
+                    }})) |thread| {
+                        workers.commit(thread, done);
+                        spawned = true;
+                    } else |_| {
+                        workers.abort(done);
+                    }
                 } else |_| {}
                 if (!spawned) {
-                    defer self.gpa.free(raw_msg);
-                    if (try server.handleMessage(raw_msg, .{
-                        .principal = principal,
-                        .sink = self.notificationSink(),
-                    })) |resp| {
-                        defer self.gpa.free(resp);
-                        self.sendToClient(resp) catch {};
-                    }
+                    try self.handleSync(server, raw_msg, principal);
                 }
             } else {
-                defer self.gpa.free(raw_msg);
-                if (try server.handleMessage(raw_msg, .{
-                    .principal = principal,
-                    .sink = self.notificationSink(),
-                })) |resp| {
-                    defer self.gpa.free(resp);
-                    self.sendToClient(resp) catch {};
-                }
+                try self.handleSync(server, raw_msg, principal);
             }
         }
     }
