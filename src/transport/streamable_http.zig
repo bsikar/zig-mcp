@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const jsonrpc = @import("../jsonrpc.zig");
 const protocol = @import("../protocol.zig");
 const router_mod = @import("../router.zig");
@@ -25,18 +24,15 @@ pub const isLoopbackAddress = security.isLoopbackAddress;
 pub const Session = session_mod.Session;
 pub const writeSseEvent = session_mod.writeSseEvent;
 
-fn applySocketTimeout(handle: std.Io.net.Socket.Handle, is_read: bool, timeout_ms: u64) void {
-    if (timeout_ms == 0) return;
-    // Zig 0.17 std.Io.Threaded uses raw NT AFD handles on Windows rather than Winsock2 sockets.
-    if (builtin.os.tag == .windows) return;
-    const opt: u32 = if (is_read) std.posix.SO.RCVTIMEO else std.posix.SO.SNDTIMEO;
-    const clamped_s: u64 = @min(timeout_ms / 1000, @as(u64, std.math.maxInt(i32)));
-    const rem_us: u64 = (timeout_ms % 1000) * 1000;
-    const tv = std.posix.timeval{
-        .sec = @intCast(clamped_s),
-        .usec = @intCast(rem_us),
-    };
-    std.posix.setsockopt(handle, std.posix.SOL.SOCKET, opt, std.mem.asBytes(&tv)) catch {};
+const ActiveStream = struct {
+    stream: std.Io.net.Stream,
+    deadline_ms: *std.atomic.Value(i64),
+};
+
+threadlocal var current_conn_deadline: ?*std.atomic.Value(i64) = null;
+
+fn clearCurrentReadDeadline() void {
+    if (current_conn_deadline) |d| d.store(0, .release);
 }
 
 /// MCP `2025-11-25` Streamable HTTP transport serving `/mcp` (`POST`, `GET` SSE + `Last-Event-ID`, `DELETE`).
@@ -53,7 +49,9 @@ pub const StreamableHttpServer = struct {
     sessions_mutex: std.Io.Mutex = .init,
     sessions: std.ArrayList(*Session) = .empty,
     active_streams_mutex: std.Io.Mutex = .init,
-    active_streams: std.ArrayList(std.Io.net.Stream) = .empty,
+    active_streams: std.ArrayList(ActiveStream) = .empty,
+    watchdog_mutex: std.Io.Mutex = .init,
+    watchdog_cond: std.Io.Condition = .init,
     reaped_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
@@ -101,11 +99,16 @@ pub const StreamableHttpServer = struct {
         }
         self.sessions_mutex.unlock(self.io);
 
+        // Wake the Slowloris deadline watchdog thread immediately.
+        self.watchdog_mutex.lockUncancelable(self.io);
+        self.watchdog_cond.broadcast(self.io);
+        self.watchdog_mutex.unlock(self.io);
+
         // Shut down all active TCP streams so any connection blocked in receiveHead()
         // or body reads (e.g. Slowloris clients) unblocks immediately instead of deadlocking.
         self.active_streams_mutex.lockUncancelable(self.io);
-        for (self.active_streams.items) |*st| {
-            st.shutdown(self.io, .both) catch {};
+        for (self.active_streams.items) |*entry| {
+            entry.stream.shutdown(self.io, .both) catch {};
         }
         self.active_streams_mutex.unlock(self.io);
 
@@ -170,9 +173,43 @@ pub const StreamableHttpServer = struct {
 
     /// Accepts and handles connections until `stop()` is called, reclaiming finished
     /// connection threads on each loop iteration so long-running servers never leak OS threads.
+    fn watchdogThreadMain(self: *StreamableHttpServer) void {
+        const poll_ms: i64 = @intCast(@max(@as(u64, 5), @min(self.config.read_timeout_ms / 4, 50)));
+        self.watchdog_mutex.lockUncancelable(self.io);
+        defer self.watchdog_mutex.unlock(self.io);
+
+        while (!self.stopping.load(.acquire)) {
+            _ = self.watchdog_cond.waitTimeout(self.io, &self.watchdog_mutex, .{
+                .duration = .{ .raw = .fromMilliseconds(poll_ms), .clock = .awake },
+            }) catch {};
+            if (self.stopping.load(.acquire)) break;
+
+            const now_ms = session_mod.nowMs(self.io);
+            self.active_streams_mutex.lockUncancelable(self.io);
+            for (self.active_streams.items) |*entry| {
+                const dl = entry.deadline_ms.load(.acquire);
+                if (dl > 0 and now_ms >= dl) {
+                    entry.deadline_ms.store(0, .release);
+                    entry.stream.shutdown(self.io, .both) catch {};
+                }
+            }
+            self.active_streams_mutex.unlock(self.io);
+        }
+    }
+
     pub fn serve(self: *StreamableHttpServer) !void {
         var conns = ThreadReaper.init(self.gpa, &self.reaped_connections);
-        defer conns.deinit();
+        const watchdog: ?std.Thread = if (self.config.read_timeout_ms > 0)
+            std.Thread.spawn(.{}, watchdogThreadMain, .{self}) catch null
+        else
+            null;
+        defer {
+            self.watchdog_mutex.lockUncancelable(self.io);
+            self.watchdog_cond.broadcast(self.io);
+            self.watchdog_mutex.unlock(self.io);
+            if (watchdog) |wt| wt.join();
+            conns.deinit();
+        }
 
         while (!self.stopping.load(.acquire)) {
             conns.reapFinished();
@@ -203,19 +240,23 @@ pub const StreamableHttpServer = struct {
         }
     }
 
-    fn registerActiveStream(self: *StreamableHttpServer, stream: std.Io.net.Stream) bool {
+    fn registerActiveStream(
+        self: *StreamableHttpServer,
+        stream: std.Io.net.Stream,
+        deadline_ms: *std.atomic.Value(i64),
+    ) bool {
         self.active_streams_mutex.lockUncancelable(self.io);
         defer self.active_streams_mutex.unlock(self.io);
         if (self.stopping.load(.acquire)) return false;
-        self.active_streams.append(self.gpa, stream) catch return false;
+        self.active_streams.append(self.gpa, .{ .stream = stream, .deadline_ms = deadline_ms }) catch return false;
         return true;
     }
 
     fn unregisterActiveStream(self: *StreamableHttpServer, handle: std.Io.net.Socket.Handle) void {
         self.active_streams_mutex.lockUncancelable(self.io);
         defer self.active_streams_mutex.unlock(self.io);
-        for (self.active_streams.items, 0..) |st, i| {
-            if (st.socket.handle == handle) {
+        for (self.active_streams.items, 0..) |entry, i| {
+            if (entry.stream.socket.handle == handle) {
                 _ = self.active_streams.swapRemove(i);
                 return;
             }
@@ -228,11 +269,16 @@ pub const StreamableHttpServer = struct {
         defer done.store(true, .release);
         defer stream.close(self.io);
 
-        if (!self.registerActiveStream(stream)) return;
+        const init_deadline: i64 = if (self.config.read_timeout_ms > 0)
+            session_mod.nowMs(self.io) +| @as(i64, @intCast(@min(self.config.read_timeout_ms, @as(u64, std.math.maxInt(i64)))))
+        else
+            0;
+        var deadline_ms = std.atomic.Value(i64).init(init_deadline);
+        if (!self.registerActiveStream(stream, &deadline_ms)) return;
         defer self.unregisterActiveStream(stream.socket.handle);
 
-        applySocketTimeout(stream.socket.handle, true, self.config.read_timeout_ms);
-        applySocketTimeout(stream.socket.handle, false, self.config.write_timeout_ms);
+        current_conn_deadline = &deadline_ms;
+        defer current_conn_deadline = null;
 
         var read_buf: [8192]u8 = undefined;
         var write_buf: [8192]u8 = undefined;
@@ -659,6 +705,8 @@ pub const StreamableHttpServer = struct {
             return try sendSimple(request, .unsupported_media_type, "{\"error\":\"missing Content-Type: application/json\"}");
         }
 
+        clearCurrentReadDeadline();
+
         const parsed_msg = jsonrpc.parseMessageBounded(arena, body, self.mcp_server.config.parse_limits) catch |err| {
             const code: i32 = switch (err) {
                 error.PayloadTooLarge => jsonrpc.ErrorCode.PAYLOAD_TOO_LARGE,
@@ -943,6 +991,8 @@ pub const StreamableHttpServer = struct {
         var last_seen = security.parseLastEventId(hdrs.last_event_id) catch {
             return try sendSimple(request, .bad_request, "{\"error\":\"invalid Last-Event-ID header\"}");
         };
+
+        clearCurrentReadDeadline();
 
         if (!sess.tryAcquireSseStream(self.config.max_sse_streams_per_session)) {
             return try sendSimple(request, .too_many_requests, "{\"error\":\"too many concurrent SSE streams for session\"}");
