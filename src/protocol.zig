@@ -244,7 +244,40 @@ pub const RawJson = struct {
 
     pub fn jsonStringify(self: RawJson, jws: anytype) !void {
         try jws.beginWriteRaw();
-        try jws.writer.writeAll(self.bytes);
+        if (std.mem.indexOfAny(u8, self.bytes, "\r\n") == null) {
+            try jws.writer.writeAll(self.bytes);
+        } else {
+            // Strip insignificant CR/LF outside JSON strings (and escape any raw CR/LF inside
+            // strings defensively) so multi-line schemas or structuredContent never break NDJSON.
+            var in_string = false;
+            var escaped = false;
+            var chunk_start: usize = 0;
+            for (self.bytes, 0..) |b, i| {
+                if (in_string) {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (b == '\\') {
+                        escaped = true;
+                    } else if (b == '"') {
+                        in_string = false;
+                    } else if (b == '\n' or b == '\r') {
+                        if (i > chunk_start) try jws.writer.writeAll(self.bytes[chunk_start..i]);
+                        try jws.writer.writeAll(if (b == '\n') "\\n" else "\\r");
+                        chunk_start = i + 1;
+                    }
+                } else {
+                    if (b == '"') {
+                        in_string = true;
+                    } else if (b == '\n' or b == '\r') {
+                        if (i > chunk_start) try jws.writer.writeAll(self.bytes[chunk_start..i]);
+                        chunk_start = i + 1;
+                    }
+                }
+            }
+            if (chunk_start < self.bytes.len) {
+                try jws.writer.writeAll(self.bytes[chunk_start..]);
+            }
+        }
         jws.endWriteRaw();
     }
 };

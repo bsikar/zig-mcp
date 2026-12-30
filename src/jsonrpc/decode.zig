@@ -153,18 +153,10 @@ fn canFreeRecursively(comptime T: type) bool {
         .pointer => |ptr| ptr.size == .slice,
         .array => |arr| canFreeRecursively(arr.child),
         .@"struct" => |st| blk: {
-            var any_alloc = false;
-            for (st.field_types, st.field_attrs) |ftype, fattr| {
-                if (canFreeRecursively(ftype)) {
-                    // If a pointer-owning field has a non-null comptime default, we cannot tell
-                    // after struct construction whether the slice came from static memory or heap.
-                    if (fattr.defaultValue(ftype)) |def_val| {
-                        if (@typeInfo(ftype) != .optional or def_val != null) break :blk false;
-                    }
-                    any_alloc = true;
-                }
+            for (st.field_types) |ftype| {
+                if (canFreeRecursively(ftype)) break :blk true;
             }
-            break :blk any_alloc;
+            break :blk false;
         },
         .@"union" => |un| blk: {
             for (un.field_types) |ftype| {
@@ -176,41 +168,76 @@ fn canFreeRecursively(comptime T: type) bool {
     };
 }
 
-fn freeDecodedValue(comptime T: type, allocator: std.mem.Allocator, val: T) void {
+fn freeDecodedValueWithDefaults(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    val: T,
+    comptime outer_default: ?T,
+    comptime field_default: ?T,
+) void {
     if (comptime !canFreeRecursively(T)) return;
     switch (@typeInfo(T)) {
         .optional => |opt| {
-            if (val) |inner| freeDecodedValue(opt.child, allocator, inner);
+            if (val) |inner| {
+                const od: ?opt.child = if (outer_default) |d| d else null;
+                const fd: ?opt.child = if (field_default) |d| d else null;
+                freeDecodedValueWithDefaults(opt.child, allocator, inner, od, fd);
+            }
         },
         .pointer => |ptr| {
             if (ptr.size == .slice) {
+                if (val.len == 0) return;
+                if (comptime outer_default) |od| {
+                    if (val.ptr == od.ptr) return;
+                }
+                if (comptime field_default) |fd| {
+                    if (val.ptr == fd.ptr) return;
+                }
                 if (comptime ptr.child != u8 and canFreeRecursively(ptr.child)) {
-                    for (val) |item| freeDecodedValue(ptr.child, allocator, item);
+                    for (val) |item| freeDecodedValueWithDefaults(ptr.child, allocator, item, null, null);
                 }
                 allocator.free(val);
             }
         },
         .array => |arr| {
-            for (val) |item| freeDecodedValue(arr.child, allocator, item);
+            inline for (0..arr.len) |i| {
+                const od: ?arr.child = if (outer_default) |d| d[i] else null;
+                const fd: ?arr.child = if (field_default) |d| d[i] else null;
+                freeDecodedValueWithDefaults(arr.child, allocator, val[i], od, fd);
+            }
         },
         .@"struct" => |st| {
-            inline for (st.field_names, st.field_types) |fname, ftype| {
+            inline for (st.field_names, st.field_types, st.field_attrs) |fname, ftype, fattr| {
                 if (comptime canFreeRecursively(ftype)) {
-                    freeDecodedValue(ftype, allocator, @field(val, fname));
+                    const od: ?ftype = if (outer_default) |d| @field(d, fname) else if (field_default) |d| @field(d, fname) else null;
+                    const fd: ?ftype = fattr.defaultValue(ftype);
+                    freeDecodedValueWithDefaults(ftype, allocator, @field(val, fname), od, fd);
                 }
             }
         },
         .@"union" => |un| {
+            _ = un;
             switch (val) {
                 inline else => |payload, tag| {
                     const FType = @FieldType(T, @tagName(tag));
-                    _ = un;
-                    freeDecodedValue(FType, allocator, payload);
+                    const od: ?FType = if (outer_default) |d|
+                        (if (@as(std.meta.Tag(T), d) == tag) @field(d, @tagName(tag)) else null)
+                    else
+                        null;
+                    const fd: ?FType = if (field_default) |d|
+                        (if (@as(std.meta.Tag(T), d) == tag) @field(d, @tagName(tag)) else null)
+                    else
+                        null;
+                    freeDecodedValueWithDefaults(FType, allocator, payload, od, fd);
                 },
             }
         },
         else => {},
     }
+}
+
+fn freeDecodedValue(comptime T: type, allocator: std.mem.Allocator, val: T) void {
+    freeDecodedValueWithDefaults(T, allocator, val, null, null);
 }
 
 /// Decodes a `std.json.Value` into a typed Zig value using `allocator` (typically a request arena).

@@ -136,6 +136,7 @@ pub const StdioTransport = struct {
         transport: *StdioTransport,
         server: *server_mod.Server,
         raw_line: []u8,
+        req_id: jsonrpc.Id,
         done: *std.atomic.Value(bool),
         cancel_tok: cancel_mod.CancelToken,
     };
@@ -144,20 +145,29 @@ pub const StdioTransport = struct {
         defer args.done.store(true, .release);
         defer args.server.cancel_registry.unregisterToken(args.transport.io, args.cancel_tok);
         defer args.transport.gpa.free(args.raw_line);
+        defer args.req_id.free(args.transport.gpa);
         const maybe_resp = args.server.handleMessage(args.raw_line, .{
             .principal = args.transport.principal,
             .sink = args.transport.notificationSink(),
             .pre_registered_cancel = args.cancel_tok,
         }) catch return;
         if (maybe_resp) |resp| {
-            defer args.transport.gpa.free(resp);
-            // Client pipe may have closed while this worker was running.
-            args.transport.writeFrame(resp) catch {};
+            defer args.server.gpa.free(resp);
+            args.transport.writeFrame(resp) catch |err| switch (err) {
+                error.InvalidNdjsonFrame => {
+                    const fallback = jsonrpc.formatErrorResponseAlloc(
+                        args.transport.gpa,
+                        args.req_id,
+                        jsonrpc.ErrorCode.INTERNAL_ERROR,
+                        "Internal serialization error: response contained invalid newline",
+                        null,
+                    ) catch return;
+                    defer args.transport.gpa.free(fallback);
+                    args.transport.writeFrame(fallback) catch {};
+                },
+                else => {},
+            };
         }
-    }
-
-    fn shouldRunAsync(self: *const StdioTransport, raw_line: []const u8) bool {
-        return jsonrpc.isRequestMethod(self.gpa, raw_line, "tools/call");
     }
 
     fn handleLineSync(self: *StdioTransport, server: *server_mod.Server, raw_line: []u8) !bool {
@@ -166,8 +176,22 @@ pub const StdioTransport = struct {
             .principal = self.principal,
             .sink = self.notificationSink(),
         })) |resp| {
-            defer self.gpa.free(resp);
-            self.writeFrame(resp) catch return false;
+            defer server.gpa.free(resp);
+            self.writeFrame(resp) catch |err| switch (err) {
+                error.InvalidNdjsonFrame => {
+                    const fallback = try jsonrpc.formatErrorResponseAlloc(
+                        self.gpa,
+                        null,
+                        jsonrpc.ErrorCode.INTERNAL_ERROR,
+                        "Internal serialization error: response contained invalid newline",
+                        null,
+                    );
+                    defer self.gpa.free(fallback);
+                    self.writeFrame(fallback) catch return false;
+                    return true;
+                },
+                else => return false,
+            };
         }
         return true;
     }
@@ -222,39 +246,55 @@ pub const StdioTransport = struct {
                     };
                 },
                 .line => |raw_line| {
-                    const async_req_id = if (workers.activeCount() < self.max_concurrent_tool_calls)
+                    const async_req_id = if (self.max_concurrent_tool_calls > 0)
                         jsonrpc.extractRequestIdForMethod(self.gpa, raw_line, "tools/call", server.config.parse_limits)
                     else
                         null;
                     if (async_req_id) |req_id| {
-                        defer req_id.free(self.gpa);
+                        var req_id_owned = true;
+                        defer if (req_id_owned) req_id.free(self.gpa);
                         var spawned = false;
-                        // Pre-register the cancel token on the reader/dispatch thread BEFORE spawning
-                        // so a pipelined `notifications/cancelled` arriving immediately cannot race.
-                        if (server.cancel_registry.register(self.io, null, req_id)) |cancel_tok| {
-                            if (workers.prepare()) |done| {
-                                if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
-                                    .transport = self,
-                                    .server = server,
-                                    .raw_line = raw_line,
-                                    .done = done,
-                                    .cancel_tok = cancel_tok,
-                                }})) |thread| {
-                                    workers.commit(thread, done);
-                                    spawned = true;
+                        if (workers.activeCount() < self.max_concurrent_tool_calls) {
+                            // Pre-register the cancel token on the reader/dispatch thread BEFORE spawning
+                            // so a pipelined `notifications/cancelled` arriving immediately cannot race.
+                            if (server.cancel_registry.register(self.io, null, req_id)) |cancel_tok| {
+                                if (workers.prepare()) |done| {
+                                    if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
+                                        .transport = self,
+                                        .server = server,
+                                        .raw_line = raw_line,
+                                        .req_id = req_id,
+                                        .done = done,
+                                        .cancel_tok = cancel_tok,
+                                    }})) |thread| {
+                                        workers.commit(thread, done);
+                                        req_id_owned = false;
+                                        spawned = true;
+                                    } else |_| {
+                                        workers.abort(done);
+                                        server.cancel_registry.unregisterToken(self.io, cancel_tok);
+                                    }
                                 } else |_| {
-                                    workers.abort(done);
                                     server.cancel_registry.unregisterToken(self.io, cancel_tok);
                                 }
-                            } else |_| {
-                                server.cancel_registry.unregisterToken(self.io, cancel_tok);
-                            }
-                        } else |_| {}
+                            } else |_| {}
+                        }
                         if (!spawned) {
-                            if (!try self.handleLineSync(server, raw_line)) {
+                            // Never fall back to blocking the dispatch thread when the worker pool
+                            // is saturated, as that would deadlock incoming `notifications/cancelled`.
+                            self.gpa.free(raw_line);
+                            const busy_resp = try jsonrpc.formatErrorResponseAlloc(
+                                self.gpa,
+                                req_id,
+                                jsonrpc.ErrorCode.SERVER_BUSY,
+                                "Server busy: maximum concurrent tool calls reached",
+                                null,
+                            );
+                            defer self.gpa.free(busy_resp);
+                            self.writeFrame(busy_resp) catch {
                                 cancel_workers_on_exit = true;
                                 break;
-                            }
+                            };
                         }
                     } else {
                         if (!try self.handleLineSync(server, raw_line)) {

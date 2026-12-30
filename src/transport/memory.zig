@@ -105,7 +105,7 @@ pub const MemoryTransport = struct {
             .pre_registered_cancel = args.cancel_tok,
         }) catch return;
         if (maybe_resp) |resp| {
-            defer args.transport.gpa.free(resp);
+            defer args.server.gpa.free(resp);
             // Client may have closed the transport while this worker was running.
             args.transport.sendToClient(resp) catch {};
         }
@@ -117,7 +117,7 @@ pub const MemoryTransport = struct {
             .principal = principal,
             .sink = self.notificationSink(),
         })) |resp| {
-            defer self.gpa.free(resp);
+            defer server.gpa.free(resp);
             // Client may have closed the transport before receiving the response.
             self.sendToClient(resp) catch {};
         }
@@ -140,35 +140,48 @@ pub const MemoryTransport = struct {
             };
             workers.reapFinished();
 
-            const async_req_id = if (workers.activeCount() < self.max_concurrent_tool_calls)
+            const async_req_id = if (self.max_concurrent_tool_calls > 0)
                 jsonrpc.extractRequestIdForMethod(self.gpa, raw_msg, "tools/call", server.config.parse_limits)
             else
                 null;
             if (async_req_id) |req_id| {
                 defer req_id.free(self.gpa);
                 var spawned = false;
-                if (server.cancel_registry.register(self.io, null, req_id)) |cancel_tok| {
-                    if (workers.prepare()) |done| {
-                        if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
-                            .transport = self,
-                            .server = server,
-                            .raw_msg = raw_msg,
-                            .principal = principal,
-                            .done = done,
-                            .cancel_tok = cancel_tok,
-                        }})) |thread| {
-                            workers.commit(thread, done);
-                            spawned = true;
+                if (workers.activeCount() < self.max_concurrent_tool_calls) {
+                    if (server.cancel_registry.register(self.io, null, req_id)) |cancel_tok| {
+                        if (workers.prepare()) |done| {
+                            if (std.Thread.spawn(.{}, workerMain, .{WorkerArgs{
+                                .transport = self,
+                                .server = server,
+                                .raw_msg = raw_msg,
+                                .principal = principal,
+                                .done = done,
+                                .cancel_tok = cancel_tok,
+                            }})) |thread| {
+                                workers.commit(thread, done);
+                                spawned = true;
+                            } else |_| {
+                                workers.abort(done);
+                                server.cancel_registry.unregisterToken(self.io, cancel_tok);
+                            }
                         } else |_| {
-                            workers.abort(done);
                             server.cancel_registry.unregisterToken(self.io, cancel_tok);
                         }
-                    } else |_| {
-                        server.cancel_registry.unregisterToken(self.io, cancel_tok);
-                    }
-                } else |_| {}
+                    } else |_| {}
+                }
                 if (!spawned) {
-                    try self.handleSync(server, raw_msg, principal);
+                    // Reject excess concurrent tool calls with SERVER_BUSY instead of blocking
+                    // the dispatch thread (which would prevent `notifications/cancelled` delivery).
+                    self.gpa.free(raw_msg);
+                    const busy_resp = try jsonrpc.formatErrorResponseAlloc(
+                        self.gpa,
+                        req_id,
+                        jsonrpc.ErrorCode.SERVER_BUSY,
+                        "Server busy: maximum concurrent tool calls reached",
+                        null,
+                    );
+                    defer self.gpa.free(busy_resp);
+                    self.sendToClient(busy_resp) catch {};
                 }
             } else {
                 try self.handleSync(server, raw_msg, principal);

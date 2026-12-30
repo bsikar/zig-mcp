@@ -28,7 +28,11 @@ pub const ContentBlock = protocol.ContentBlock;
 pub const ToolAnnotations = protocol.ToolAnnotations;
 pub const ResourceContents = protocol.ResourceContents;
 pub const StdioTransport = transport.stdio.StdioTransport;
+pub const StdioConfig = transport.stdio.StdioConfig;
 pub const StreamableHttpServer = transport.streamable_http.StreamableHttpServer;
+pub const StreamableHttpConfig = transport.streamable_http.StreamableHttpConfig;
+pub const AuthCallback = transport.streamable_http.AuthCallback;
+pub const AuthResult = transport.streamable_http.AuthResult;
 pub const MemoryTransport = transport.memory.MemoryTransport;
 
 test {

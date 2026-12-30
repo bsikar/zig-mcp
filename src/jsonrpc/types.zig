@@ -14,6 +14,7 @@ pub const ErrorCode = struct {
     pub const RESOURCE_NOT_FOUND: i32 = -32002;
     pub const FORBIDDEN: i32 = -32003;
     pub const PAYLOAD_TOO_LARGE: i32 = -32004;
+    pub const SERVER_BUSY: i32 = -32005;
     pub const REQUEST_CANCELLED: i32 = -32800;
 };
 

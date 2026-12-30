@@ -329,6 +329,90 @@ fn skipValueBounded(scanner: *std.json.Scanner, max_depth: usize, tokens_remaini
     }
 }
 
+const BoundedStringResult = union(enum) {
+    ok: []const u8,
+    too_long,
+    invalid,
+};
+
+fn appendBoundedPiece(buf: []u8, len: *usize, overflow: *bool, piece: []const u8) void {
+    if (overflow.*) return;
+    if (piece.len <= buf.len - len.*) {
+        @memcpy(buf[len.* .. len.* + piece.len], piece);
+        len.* += piece.len;
+    } else {
+        overflow.* = true;
+    }
+}
+
+/// Consumes an entire JSON string token from `scanner` using streaming `scanner.next()`.
+/// Always advances the scanner past the closing quote (whether escaped or unescaped, short
+/// or arbitrarily long), preventing key/value parity desynchronization on oversized tokens.
+fn readBoundedStringToken(
+    scanner: *std.json.Scanner,
+    buf: []u8,
+    tokens_remaining: *usize,
+) BoundedStringResult {
+    var len: usize = 0;
+    var overflow = false;
+    while (true) {
+        if (tokens_remaining.* == 0) return .invalid;
+        tokens_remaining.* -= 1;
+        const tok = scanner.next() catch return .invalid;
+        switch (tok) {
+            .string => |s| {
+                appendBoundedPiece(buf, &len, &overflow, s);
+                return if (overflow) .too_long else .{ .ok = buf[0..len] };
+            },
+            .partial_string => |s| appendBoundedPiece(buf, &len, &overflow, s),
+            .partial_string_escaped_1 => |arr| appendBoundedPiece(buf, &len, &overflow, &arr),
+            .partial_string_escaped_2 => |arr| appendBoundedPiece(buf, &len, &overflow, &arr),
+            .partial_string_escaped_3 => |arr| appendBoundedPiece(buf, &len, &overflow, &arr),
+            .partial_string_escaped_4 => |arr| appendBoundedPiece(buf, &len, &overflow, &arr),
+            else => return .invalid,
+        }
+    }
+}
+
+const MatchStringResult = enum { matched, mismatched, invalid };
+
+fn matchStringPiece(expected: []const u8, pos: *usize, ok: *bool, piece: []const u8) void {
+    if (!ok.*) return;
+    if (piece.len <= expected.len - pos.* and std.mem.eql(u8, piece, expected[pos.* .. pos.* + piece.len])) {
+        pos.* += piece.len;
+    } else {
+        ok.* = false;
+    }
+}
+
+/// Consumes an entire JSON string token from `scanner` and returns whether its decoded
+/// UTF-8 bytes equal `expected`, without allocating or desynchronizing on long strings.
+fn matchStringToken(
+    scanner: *std.json.Scanner,
+    expected: []const u8,
+    tokens_remaining: *usize,
+) MatchStringResult {
+    var pos: usize = 0;
+    var ok = true;
+    while (true) {
+        if (tokens_remaining.* == 0) return .invalid;
+        tokens_remaining.* -= 1;
+        const tok = scanner.next() catch return .invalid;
+        switch (tok) {
+            .string => |s| {
+                matchStringPiece(expected, &pos, &ok, s);
+                return if (ok and pos == expected.len) .matched else .mismatched;
+            },
+            .partial_string => |s| matchStringPiece(expected, &pos, &ok, s),
+            .partial_string_escaped_1 => |arr| matchStringPiece(expected, &pos, &ok, &arr),
+            .partial_string_escaped_2 => |arr| matchStringPiece(expected, &pos, &ok, &arr),
+            .partial_string_escaped_3 => |arr| matchStringPiece(expected, &pos, &ok, &arr),
+            .partial_string_escaped_4 => |arr| matchStringPiece(expected, &pos, &ok, &arr),
+            else => return .invalid,
+        }
+    }
+}
+
 /// If `raw_input` is a valid top-level JSON-RPC 2.0 request object whose final `"method"`
 /// equals `expected_method` (respecting JSON escapes and duplicate keys via last-key-wins)
 /// and has a valid string or integer `"id"`, returns an owned copy of that `Id` (caller must
@@ -340,7 +424,6 @@ pub fn extractRequestIdForMethod(
     limits: ParseLimits,
 ) ?Id {
     if (raw_input.len > limits.max_bytes) return null;
-    const max_token_len: usize = 256;
     const max_scan_depth: usize = limits.max_depth;
     var tokens_remaining: usize = @max(limits.max_array_items *| 4, 16384);
 
@@ -360,6 +443,8 @@ pub fn extractRequestIdForMethod(
         if (last_id) |id| id.free(gpa);
     };
 
+    var key_buf: [32]u8 = undefined;
+
     while (true) {
         const key_tt = scanner.peekNextTokenType() catch return null;
         if (key_tt == .object_end) {
@@ -378,17 +463,8 @@ pub fn extractRequestIdForMethod(
         if (key_count >= limits.max_keys) return null;
         key_count += 1;
 
-        const key_tok = scanner.nextAllocMax(gpa, .alloc_if_needed, max_token_len) catch |err| switch (err) {
-            error.ValueTooLong => {
-                // Key is longer than any JSON-RPC top-level field name; skip its key and value.
-                if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
-                if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
-                continue;
-            },
-            else => return null,
-        };
-        const key_kind: enum { other, jsonrpc, method, id, result_or_error } = switch (key_tok) {
-            .string => |s| if (std.mem.eql(u8, s, "jsonrpc"))
+        const key_kind: enum { other, jsonrpc, method, id, result_or_error } = switch (readBoundedStringToken(&scanner, &key_buf, &tokens_remaining)) {
+            .ok => |s| if (std.mem.eql(u8, s, "jsonrpc"))
                 .jsonrpc
             else if (std.mem.eql(u8, s, "method"))
                 .method
@@ -398,34 +474,19 @@ pub fn extractRequestIdForMethod(
                 .result_or_error
             else
                 .other,
-            .allocated_string => |s| blk: {
-                defer gpa.free(s);
-                break :blk if (std.mem.eql(u8, s, "jsonrpc"))
-                    .jsonrpc
-                else if (std.mem.eql(u8, s, "method"))
-                    .method
-                else if (std.mem.eql(u8, s, "id"))
-                    .id
-                else if (std.mem.eql(u8, s, "result") or std.mem.eql(u8, s, "error"))
-                    .result_or_error
-                else
-                    .other;
-            },
-            else => return null,
+            // Key was fully consumed past its closing quote; only its value remains.
+            .too_long => .other,
+            .invalid => return null,
         };
 
         switch (key_kind) {
             .jsonrpc => {
                 const val_tt = scanner.peekNextTokenType() catch return null;
                 if (val_tt == .string) {
-                    const val_tok = scanner.nextAllocMax(gpa, .alloc_if_needed, max_token_len) catch return null;
-                    jsonrpc_ok = switch (val_tok) {
-                        .string => |s| std.mem.eql(u8, s, VERSION),
-                        .allocated_string => |s| blk: {
-                            defer gpa.free(s);
-                            break :blk std.mem.eql(u8, s, VERSION);
-                        },
-                        else => false,
+                    jsonrpc_ok = switch (matchStringToken(&scanner, VERSION, &tokens_remaining)) {
+                        .matched => true,
+                        .mismatched => false,
+                        .invalid => return null,
                     };
                 } else {
                     jsonrpc_ok = false;
@@ -435,21 +496,10 @@ pub fn extractRequestIdForMethod(
             .method => {
                 const val_tt = scanner.peekNextTokenType() catch return null;
                 if (val_tt == .string) {
-                    const val_tok = scanner.nextAllocMax(gpa, .alloc_if_needed, @max(expected_method.len, max_token_len)) catch |err| switch (err) {
-                        error.ValueTooLong => {
-                            matched_method = false;
-                            if (!skipValueBounded(&scanner, max_scan_depth, &tokens_remaining)) return null;
-                            continue;
-                        },
-                        else => return null,
-                    };
-                    matched_method = switch (val_tok) {
-                        .string => |s| std.mem.eql(u8, s, expected_method),
-                        .allocated_string => |s| blk: {
-                            defer gpa.free(s);
-                            break :blk std.mem.eql(u8, s, expected_method);
-                        },
-                        else => false,
+                    matched_method = switch (matchStringToken(&scanner, expected_method, &tokens_remaining)) {
+                        .matched => true,
+                        .mismatched => false,
+                        .invalid => return null,
                     };
                 } else {
                     matched_method = false;

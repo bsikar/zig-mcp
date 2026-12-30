@@ -5,13 +5,41 @@ pub fn build(b: *std.Build) void {
     const mcp_mod = b.addModule("mcp", .{
         .root_source_file = b.path("src/root.zig"),
     });
+    // Also expose under package name `zig_mcp` pointing to the exact same module instance
+    // (consistent with the RA8 ecosystem `pkg_name == module_name` convention).
+    b.modules.put(b.graph.arena, b.graph.dupeString("zig_mcp"), mcp_mod) catch @panic("OOM");
 
     if (b.dep_prefix.len != 0) return;
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Compiled examples (wired into default `zig build` so bare `zig build` validates
+    // library and README example compilation instead of acting as a silent no-op).
+    const examples_step = b.step("examples", "Compile stdio and Streamable HTTP example servers");
+    const example_specs = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "stdio_server_example", .path = "examples/stdio_server.zig" },
+        .{ .name = "streamable_http_server_example", .path = "examples/streamable_http_server.zig" },
+    };
+    for (example_specs) |ex| {
+        const ex_mod = b.createModule(.{
+            .root_source_file = b.path(ex.path),
+            .target = target,
+            .optimize = optimize,
+        });
+        ex_mod.addImport("mcp", mcp_mod);
+        ex_mod.addImport("zig_mcp", mcp_mod);
+        const ex_exe = b.addExecutable(.{
+            .name = ex.name,
+            .root_module = ex_mod,
+        });
+        const install_ex = b.addInstallArtifact(ex_exe, .{});
+        examples_step.dependOn(&install_ex.step);
+        b.getInstallStep().dependOn(&install_ex.step);
+    }
+
     const test_step = b.step("test", "Run zig-mcp unit, conformance, security, fuzz, and pipe latency tests");
+    test_step.dependOn(examples_step);
 
     // 1. Internal unit tests + refAllDecls
     const unit_tests = b.addTest(.{
@@ -31,6 +59,7 @@ pub fn build(b: *std.Build) void {
         "tests/streamable_http_sessions.zig",
         "tests/hardening_audit.zig",
         "tests/conformance_fuzz.zig",
+        "tests/audit_remediation.zig",
     };
 
     for (suite_files) |file_path| {

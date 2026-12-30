@@ -411,6 +411,7 @@ test "Server isolates min_log_level and resource subscriptions per session" {
     var router = mcp.Router.init(gpa);
     defer router.deinit();
     try router.addTool(void, void, .{ .name = "emit_info" }, logTool);
+    try router.addResource(.{ .uri = "ra8://r/1", .name = "r1" }, null, readStaticStatus);
 
     var server = mcp.Server.init(gpa, io, &router, .{
         .require_initialized = false,
