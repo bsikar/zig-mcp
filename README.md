@@ -4,7 +4,7 @@
 ![Zig 0.17.0](https://img.shields.io/badge/Zig-0.17.0-f7a41d)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Zero-dependency pure-Zig (`0.17.0`) Model Context Protocol (`2025-11-25`) library used by [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator), [bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader), and [bsikar/ra8-espresso](https://github.com/bsikar/ra8-espresso).
+Zero-dependency Zig (`0.17.0`) Model Context Protocol (`2025-11-25`) library used by [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator), [bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader), and [bsikar/ra8-espresso](https://github.com/bsikar/ra8-espresso).
 
 ## Usage
 
