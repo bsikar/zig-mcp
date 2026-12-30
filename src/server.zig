@@ -8,7 +8,7 @@ const router_mod = @import("router.zig");
 pub const ServerConfig = struct {
     info: protocol.Implementation = .{
         .name = "zig-mcp",
-        .version = "0.1.0",
+        .version = "0.2.1",
     },
     instructions: ?[]const u8 = null,
     page_size: usize = 50,
@@ -403,17 +403,41 @@ pub const Server = struct {
 
         const negotiated_version = protocol.negotiateProtocolVersion(params.protocolVersion);
 
-        self.caps_mutex.lockUncancelable(self.io);
-        self.client_capabilities = params.capabilities;
-        self.caps_mutex.unlock(self.io);
-
-        // Only advance uninitialized -> initializing so an already-ready session is never downgraded.
-        _ = state_ptr.cmpxchgStrong(
+        // Atomically claim the uninitialized -> initializing transition so concurrent
+        // `initialize` calls cannot both succeed or race on `client_capabilities`.
+        if (state_ptr.cmpxchgStrong(
             @backingInt(LifecycleState.uninitialized),
             @backingInt(LifecycleState.initializing),
             .acq_rel,
             .acquire,
-        );
+        )) |prev_raw| {
+            if (lifecycleFromByte(prev_raw) == .closed) {
+                return .{
+                    .response = try jsonrpc.formatErrorResponseAlloc(
+                        self.gpa,
+                        req.id,
+                        jsonrpc.ErrorCode.INVALID_REQUEST,
+                        "Server session is closed",
+                        null,
+                    ),
+                };
+            }
+            if (self.config.require_initialized) {
+                return .{
+                    .response = try jsonrpc.formatErrorResponseAlloc(
+                        self.gpa,
+                        req.id,
+                        jsonrpc.ErrorCode.INVALID_REQUEST,
+                        "Server already initialized",
+                        null,
+                    ),
+                };
+            }
+        }
+
+        self.caps_mutex.lockUncancelable(self.io);
+        self.client_capabilities = params.capabilities;
+        self.caps_mutex.unlock(self.io);
 
         const result = protocol.InitializeResult{
             .protocolVersion = negotiated_version,
@@ -520,8 +544,7 @@ pub const Server = struct {
             },
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                const msg = std.fmt.allocPrint(ctx.arena, "Tool execution error: {s}", .{@errorName(err)}) catch "Tool execution error";
-                const err_res = try protocol.ToolResult.errTextAlloc(ctx.arena, msg);
+                const err_res = try protocol.ToolResult.errTextAlloc(ctx.arena, "Tool execution error");
                 return try jsonrpc.formatSuccessResponseAlloc(self.gpa, req.id, err_res);
             },
         };
@@ -647,7 +670,7 @@ pub const Server = struct {
     }
 
     fn handleResourcesSubscribe(self: *Server, req: jsonrpc.Request, session_id: ?[]const u8) std.mem.Allocator.Error![]u8 {
-        if (!self.router.enable_resource_subscribe) {
+        if (!self.router.enable_resource_subscribe or self.router.capabilities().resources == null) {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.METHOD_NOT_FOUND, "Resource subscriptions not supported", null);
         }
         const p = req.params orelse {
@@ -692,7 +715,7 @@ pub const Server = struct {
     }
 
     fn handleResourcesUnsubscribe(self: *Server, req: jsonrpc.Request, session_id: ?[]const u8) std.mem.Allocator.Error![]u8 {
-        if (!self.router.enable_resource_subscribe) {
+        if (!self.router.enable_resource_subscribe or self.router.capabilities().resources == null) {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.METHOD_NOT_FOUND, "Resource subscriptions not supported", null);
         }
         const p = req.params orelse {
@@ -823,6 +846,7 @@ pub const Server = struct {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Unsupported ref.type", null);
         };
 
+        var completion_ctx_args: ?std.json.ObjectMap = null;
         if (p.object.get("context")) |ctx_val| {
             switch (ctx_val) {
                 .null => {},
@@ -837,6 +861,7 @@ pub const Server = struct {
                                         return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid completion context arguments", null);
                                     }
                                 }
+                                completion_ctx_args = cm;
                             },
                             else => return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid completion context arguments", null),
                         }
@@ -851,6 +876,9 @@ pub const Server = struct {
         if (arg_name != .string or arg_value != .string) {
             return try jsonrpc.formatErrorResponseAlloc(self.gpa, req.id, jsonrpc.ErrorCode.INVALID_PARAMS, "Invalid argument fields", null);
         }
+
+        ctx.completion_context = completion_ctx_args;
+        defer ctx.completion_context = null;
 
         var comp_result = handler(self.router.completion_userdata, ctx, ref, .{
             .name = arg_name.string,

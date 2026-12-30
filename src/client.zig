@@ -3,7 +3,7 @@ const jsonrpc = @import("jsonrpc.zig");
 const protocol = @import("protocol.zig");
 const memory_mod = @import("transport/memory.zig");
 
-/// Deterministic MCP `2025-11-25` client built over `MemoryTransport` (or custom send/recv callbacks).
+/// Deterministic MCP `2025-11-25` client built over `MemoryTransport`.
 pub const Client = struct {
     gpa: std.mem.Allocator,
     transport: *memory_mod.MemoryTransport,
@@ -260,6 +260,28 @@ pub const Client = struct {
         return try self.call("completion/complete", Params{
             .ref = ref,
             .argument = argument,
+        });
+    }
+
+    pub fn completeWithContext(
+        self: *Client,
+        ref: protocol.CompletionRef,
+        argument: protocol.CompletionArgument,
+        context_arguments: anytype,
+    ) !jsonrpc.Parsed(jsonrpc.Response) {
+        const norm_args = normalizeObjectArgs(context_arguments);
+        const Context = struct {
+            arguments: @TypeOf(norm_args),
+        };
+        const Params = struct {
+            ref: protocol.CompletionRef,
+            argument: protocol.CompletionArgument,
+            context: Context,
+        };
+        return try self.call("completion/complete", Params{
+            .ref = ref,
+            .argument = argument,
+            .context = .{ .arguments = norm_args },
         });
     }
 

@@ -24,6 +24,15 @@ pub const RequestContext = struct {
     session_id: ?[]const u8 = null,
     sink: ?NotificationSink = null,
     min_log_level: ?*const std.atomic.Value(u8) = null,
+    /// Optional `params.context.arguments` map provided by `completion/complete` (MCP 2025-11-25).
+    completion_context: ?std.json.ObjectMap = null,
+
+    /// Looks up a string argument from `params.context.arguments` during `completion/complete`.
+    pub fn completionContextArg(self: *const RequestContext, name: []const u8) ?[]const u8 {
+        const ctx_map = self.completion_context orelse return null;
+        const val = ctx_map.get(name) orelse return null;
+        return if (val == .string) val.string else null;
+    }
 
     pub fn isCancelled(self: *const RequestContext) bool {
         return self.cancel.isCancelled();
@@ -190,6 +199,13 @@ pub const RegisterError = error{
     DuplicateRegistration,
 } || std.mem.Allocator.Error;
 
+/// Registry of MCP tools, resources, templates, prompts, and completion handlers.
+///
+/// **Concurrency contract:** `Router` is register-before-serve immutable once attached to a
+/// running `Server` serving concurrent requests. Complete all `add*` / `set*` registrations
+/// before starting `StdioTransport.serve`, `MemoryTransport.serve`, or `StreamableHttpServer.serve`.
+/// For dynamic per-session routers, construct an isolated router/server pair via
+/// `StreamableHttpConfig.server_factory`.
 pub const Router = struct {
     gpa: std.mem.Allocator,
     tools: std.ArrayList(RegisteredTool) = .empty,
@@ -201,8 +217,12 @@ pub const Router = struct {
     before_tool_call: ?BeforeToolCallHook = null,
     enable_resource_subscribe: bool = true,
     enable_logging: bool = true,
+    /// Advertises `capabilities.tools.listChanged` in `initialize` for deployments that
+    /// emit `notifications/tools/list_changed` externally (does not imply concurrent `Router` mutation).
     tools_list_changed: bool = false,
+    /// Advertises `capabilities.resources.listChanged` in `initialize`.
     resources_list_changed: bool = false,
+    /// Advertises `capabilities.prompts.listChanged` in `initialize`.
     prompts_list_changed: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Router {

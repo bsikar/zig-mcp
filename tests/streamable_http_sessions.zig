@@ -167,7 +167,7 @@ test "Streamable HTTP security checks, CSPRNG session binding, POST SSE, GET Las
     }
     defer gpa.free(sid_owned);
 
-    // 10. Principal binding: bob cannot use alice's session -> 403 Forbidden
+    // 10. Principal binding: bob cannot use alice's session -> uniform 404 Not Found (no 403/404 oracle)
     {
         const ping_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
         const req = try std.fmt.allocPrint(
@@ -178,7 +178,7 @@ test "Streamable HTTP security checks, CSPRNG session binding, POST SSE, GET Las
         defer gpa.free(req);
         var resp = try rawHttpRequest(gpa, io, port, req);
         defer resp.deinit(gpa);
-        try std.testing.expectEqual(@as(u16, 403), resp.status);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
     }
 
     // 11. notifications/initialized -> 202 Accepted

@@ -10,9 +10,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -20,41 +24,141 @@ jobs:
           - os: ubuntu-latest
             zig_arch: x86_64-linux
             ext: tar.xz
+            sha256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+          - os: macos-latest
+            zig_arch: aarch64-macos
+            ext: tar.xz
+            sha256: b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a
           - os: windows-latest
             zig_arch: x86_64-windows
             ext: zip
+            sha256: b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428
 
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Zig 0.17.0 (Linux)
-        if: runner.os == 'Linux'
+      - name: Cache Zig toolchain & global cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/zig
+            ~/zig-cache
+          key: zig-0.17.0-${{ matrix.zig_arch }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*.zig', 'tests/**/*.zig', 'examples/**/*.zig') }}
+          restore-keys: |
+            zig-0.17.0-${{ matrix.zig_arch }}-
+
+      - name: Install Zig 0.17.0 (POSIX) with SHA-256 verification
+        if: runner.os != 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
           ZIG_VER="0.17.0"
-          URL="https://ziglang.org/download/${ZIG_VER}/zig-${{ matrix.zig_arch }}-${ZIG_VER}.${{ matrix.ext }}"
-          curl -fsSL "$URL" -o zig.tar.xz
+          ARCHIVE="zig-${{ matrix.zig_arch }}-${ZIG_VER}.${{ matrix.ext }}"
+          URL="https://ziglang.org/download/${ZIG_VER}/${ARCHIVE}"
+          curl -fsSL "$URL" -o "$ARCHIVE"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.sha256 }}  ${ARCHIVE}" | sha256sum -c -
+          else
+            echo "${{ matrix.sha256 }}  ${ARCHIVE}" | shasum -a 256 -c -
+          fi
           mkdir -p "$HOME/zig"
-          tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
+          tar -xf "$ARCHIVE" -C "$HOME/zig" --strip-components=1
+          rm -f "$ARCHIVE"
           echo "$HOME/zig" >> "$GITHUB_PATH"
 
-      - name: Install Zig 0.17.0 (Windows)
+      - name: Install Zig 0.17.0 (Windows) with SHA-256 verification
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $ver = "0.17.0"
-          $url = "https://ziglang.org/download/$ver/zig-${{ matrix.zig_arch }}-$ver.${{ matrix.ext }}"
-          Invoke-WebRequest -Uri $url -OutFile zig.zip
-          Expand-Archive -Path zig.zip -DestinationPath "$env:USERPROFILE\zig-extract" -Force
+          $archive = "zig-${{ matrix.zig_arch }}-$ver.${{ matrix.ext }}"
+          $url = "https://ziglang.org/download/$ver/$archive"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = "${{ matrix.sha256 }}"
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for ${archive}: expected $expected, got $actual"
+          }
+          Expand-Archive -Path $archive -DestinationPath "$env:USERPROFILE\zig-extract" -Force
+          Remove-Item -Force $archive
           $dir = Get-ChildItem "$env:USERPROFILE\zig-extract" | Select-Object -First 1
           "$($dir.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Verify Zig version & formatting
         run: |
           zig version
-          zig fmt --check src tests build.zig
+          zig fmt --check src tests examples build.zig build.zig.zon
 
-      - name: Run zig build test
+      - name: Build default step (library + examples)
+        run: zig build
+
+      - name: Run zig build test (Debug)
         run: zig build test --summary all
+
+      - name: Run zig build test (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+      - name: Consumer package smoke build (.paths isolation + mcp/zig_mcp aliases)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          PKG_DIR="${TMP_DIR}/pkg"
+          CONS_DIR="${TMP_DIR}/consumer"
+          mkdir -p "$PKG_DIR" "$CONS_DIR"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          # Stage ONLY build.zig.zon .paths entries to catch omitted package files.
+          cp -r build.zig build.zig.zon src LICENSE README.md "$PKG_DIR/"
+          cat > "$CONS_DIR/build.zig.zon" <<'EOF'
+          .{
+              .name = .smoke_consumer,
+              .version = "0.0.1",
+              .fingerprint = 0xa8051ea1ffc5661d,
+              .minimum_zig_version = "0.17.0",
+              .dependencies = .{
+                  .zig_mcp = .{ .path = "../pkg" },
+              },
+              .paths = .{ "build.zig", "build.zig.zon", "main.zig" },
+          }
+          EOF
+          cat > "$CONS_DIR/build.zig" <<'EOF'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              const target = b.standardTargetOptions(.{});
+              const optimize = b.standardOptimizeOption(.{});
+              const dep = b.dependency("zig_mcp", .{});
+              const mod_mcp = dep.module("mcp");
+              const mod_pkg = dep.module("zig_mcp");
+              std.debug.assert(mod_mcp == mod_pkg);
+              const exe = b.addExecutable(.{
+                  .name = "smoke",
+                  .root_module = b.createModule(.{
+                      .root_source_file = b.path("main.zig"),
+                      .target = target,
+                      .optimize = optimize,
+                      .imports = &.{
+                          .{ .name = "mcp", .module = mod_mcp },
+                          .{ .name = "zig_mcp", .module = mod_pkg },
+                      },
+                  }),
+              });
+              b.installArtifact(exe);
+          }
+          EOF
+          cat > "$CONS_DIR/main.zig" <<'EOF'
+          const mcp = @import("mcp");
+          const zm = @import("zig_mcp");
+          comptime {
+              if (mcp.Server != zm.Server) @compileError("module alias mismatch");
+              _ = mcp.StreamableHttpConfig;
+              _ = mcp.StdioConfig;
+              _ = mcp.AuthCallback;
+              _ = mcp.AuthResult;
+          }
+          pub fn main() void {}
+          EOF
+          (cd "$CONS_DIR" && zig build)

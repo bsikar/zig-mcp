@@ -117,9 +117,14 @@ pub const StreamableHttpConfig = struct {
     session_ttl_ms: u64 = 30 * 60 * 1000,
     /// When true and `max_sessions` is full of non-expired sessions, evict the least-recently-used idle session.
     evict_lru_on_full: bool = false,
-    /// Socket receive timeout (`SO_RCVTIMEO`) in milliseconds to defend against Slowloris stalls (0 disables).
+    /// Per-request read deadline in milliseconds to defend against Slowloris stalls (0 disables).
+    /// Enforced via the POSIX connection deadline watchdog. On Windows, Zig 0.17 `std.Io.Threaded`
+    /// uses raw NT AFD without `SO_RCVTIMEO` and marks cross-thread `STATUS_CANCELLED` unreachable,
+    /// so socket-abort watchdogs are disabled on Windows.
     read_timeout_ms: u64 = 30_000,
-    /// Socket send timeout (`SO_SNDTIMEO`) in milliseconds (0 disables).
+    /// Per-write/flush send deadline in milliseconds to defend against Slow-Read DoS (0 disables).
+    /// Enforced via the POSIX connection deadline watchdog around HTTP responses, POST SSE chunks,
+    /// GET SSE event flushes, and keepalives (POSIX-only due to Zig 0.17 Windows NT AFD limitations).
     write_timeout_ms: u64 = 30_000,
     /// Optional handler for unauthenticated `GET /.well-known/...` discovery endpoints (e.g. RFC 9728).
     well_known_handler: ?WellKnownHandler = null,
@@ -224,6 +229,9 @@ fn isDefaultAllowedHost(host: []const u8) bool {
         std.ascii.eqlIgnoreCase(host_only, "[::1]");
 }
 
+/// Default loopback Origin policy. Permits any valid loopback port on `127.0.0.1`, `localhost`,
+/// or `[::1]` (safe because CORS `Access-Control-Allow-Origin` headers are never emitted;
+/// configure `StreamableHttpConfig.allowed_origins` to pin exact scheme/host/port tuples).
 fn isDefaultAllowedOrigin(origin: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(origin, "null")) return false;
     const prefix = if (std.ascii.startsWithIgnoreCase(origin, "http://"))
@@ -247,6 +255,61 @@ fn isZeroQValue(raw: []const u8) bool {
         }
         return true;
     }
+    return false;
+}
+
+fn rangeIsZeroQ(params: *std.mem.SplitIterator(u8, .scalar)) bool {
+    while (params.next()) |param| {
+        const trimmed = std.mem.trim(u8, param, " \t");
+        const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        const key = std.mem.trim(u8, trimmed[0..eq], " \t");
+        if (std.ascii.eqlIgnoreCase(key, "q")) {
+            if (isZeroQValue(trimmed[eq + 1 ..])) return true;
+        }
+    }
+    return false;
+}
+
+/// Evaluates an RFC 9110 `Accept` header against concrete `needle` (e.g. `"application/json"`),
+/// supporting exact media types, `type/*`, `*/*`, specificity precedence, and `q=0` exclusions.
+/// An absent `Accept` header permits any media type per RFC 9110 §12.5.1.
+pub fn acceptAllows(accept: ?[]const u8, needle: []const u8) bool {
+    const a = accept orelse return true;
+    const slash = std.mem.indexOfScalar(u8, needle, '/') orelse return false;
+    const needle_type = needle[0..slash];
+
+    var exact_seen = false;
+    var exact_allowed = false;
+    var type_wild_seen = false;
+    var type_wild_allowed = false;
+    var any_wild_seen = false;
+    var any_wild_allowed = false;
+
+    var ranges = std.mem.splitScalar(u8, a, ',');
+    while (ranges.next()) |range| {
+        var params = std.mem.splitScalar(u8, range, ';');
+        const media = std.mem.trim(u8, params.next() orelse continue, " \t");
+        if (media.len == 0) continue;
+        const disallowed = rangeIsZeroQ(&params);
+
+        if (std.ascii.eqlIgnoreCase(media, needle)) {
+            exact_seen = true;
+            if (!disallowed) exact_allowed = true;
+        } else if (std.mem.eql(u8, media, "*/*")) {
+            any_wild_seen = true;
+            if (!disallowed) any_wild_allowed = true;
+        } else if (std.mem.endsWith(u8, media, "/*")) {
+            const mtype = media[0 .. media.len - 2];
+            if (std.ascii.eqlIgnoreCase(mtype, needle_type)) {
+                type_wild_seen = true;
+                if (!disallowed) type_wild_allowed = true;
+            }
+        }
+    }
+
+    if (exact_seen) return exact_allowed;
+    if (type_wild_seen) return type_wild_allowed;
+    if (any_wild_seen) return any_wild_allowed;
     return false;
 }
 
@@ -409,4 +472,15 @@ test "deterministic PRNG fuzz: HTTP security parsers handle arbitrary inputs cle
     try std.testing.expect(!acceptContains("text/event-stream;q=0.000", "text/event-stream"));
     try std.testing.expect(!acceptContains("text/event-stream2", "text/event-stream"));
     try std.testing.expect(acceptContains("text/event-stream; q=0, text/event-stream; q=0.1", "text/event-stream"));
+
+    // RFC 9110 acceptAllows wildcard & specificity cases.
+    try std.testing.expect(acceptAllows(null, "application/json"));
+    try std.testing.expect(acceptAllows("*/*", "application/json"));
+    try std.testing.expect(acceptAllows("application/*", "application/json"));
+    try std.testing.expect(!acceptAllows("text/plain", "application/json"));
+    try std.testing.expect(!acceptAllows("application/json; q=0", "application/json"));
+    try std.testing.expect(!acceptAllows("application/json; q=0, */*; q=1", "application/json"));
+    try std.testing.expect(acceptAllows("application/json; q=0, */*; q=1", "text/event-stream"));
+    try std.testing.expect(acceptAllows("text/event-stream", "text/event-stream"));
+    try std.testing.expect(!acceptAllows("text/event-stream", "application/json"));
 }
