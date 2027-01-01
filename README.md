@@ -9,7 +9,7 @@ Zero-dependency Zig (`0.17.0`) Model Context Protocol (`2025-11-25`) library use
 ## Usage
 
 ```bash
-zig fetch --save https://github.com/bsikar/zig-mcp/archive/refs/tags/v0.2.1.tar.gz
+zig fetch --save https://github.com/bsikar/zig-mcp/archive/refs/tags/v0.2.2.tar.gz
 ```
 
 ```zig
@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
     var router = mcp.Router.init(init.gpa);
     defer router.deinit();
     try router.addTool(AddParams, void, .{ .name = "add", .description = "Add two integers" }, handleAdd);
-    var server = mcp.Server.init(init.gpa, init.io, &router, .{ .info = .{ .name = "example-mcp", .version = "0.2.1" } });
+    var server = mcp.Server.init(init.gpa, init.io, &router, .{ .info = .{ .name = "example-mcp", .version = "0.2.2" } });
     defer server.deinit();
     var transport = mcp.StdioTransport.init(init.gpa, init.io, .{});
     try transport.serve(&server);
