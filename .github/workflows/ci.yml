@@ -92,6 +92,32 @@ jobs:
           zig version
           zig fmt --check src tests examples build.zig build.zig.zon
 
+      - name: Enforce .zig-test-contract.json
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PYEOF'
+          import json, pathlib, re, sys
+
+          contract = json.loads(pathlib.Path(".zig-test-contract.json").read_text())
+          for p in contract["test_roots"] + contract["covered_sources"]:
+              if not pathlib.Path(p).is_file():
+                  sys.exit(f"Missing contract path: {p}")
+          actual = sorted(
+              str(p).replace("\\", "/")
+              for base in ("src", "tests")
+              for p in pathlib.Path(base).rglob("*.zig")
+          )
+          if sorted(contract["covered_sources"]) != actual:
+              sys.exit(f"covered_sources mismatch: contract={sorted(contract['covered_sources'])} actual={actual}")
+          named = sum(
+              len(re.findall(r'^\s*test\s+"[^"]+"\s*\{', pathlib.Path(p).read_text(), re.M))
+              for p in actual
+          )
+          minimum = int(contract["minimum_tests"])
+          if named < minimum:
+              sys.exit(f"Contract violation: {named} named tests < minimum_tests={minimum}")
+          print(f"Test contract satisfied: {len(actual)} sources, {named} named tests >= {minimum}")
+          PYEOF
       - name: Build default step (library + examples)
         run: zig build
 
